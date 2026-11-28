@@ -46,6 +46,14 @@ export const MACOS_MANAGED_WRAPPER_KEY = 'com.yuhuan.usageMonitor.managedWrapper
 const REMOTE_DEBUG_ANY_RE = /(?:^|\s)--remote-debugging-port(?:=|\s|$)/i;
 const REMOTE_DEBUG_MANAGED_ZERO_RE = /(?:^|\s+)--remote-debugging-port=(?:"0"|'0'|0)(?=\s|$)/gi;
 
+function isLauncherTestSandbox() {
+  return (
+    lsRuntimeEndpoint.addr === 'test.invalid' ||
+    Boolean(process.env.NODE_TEST_CONTEXT) ||
+    process.execArgv.includes('--test')
+  );
+}
+
 function normalizeLauncherProduct(rawProduct, fallback = 'desktop') {
   const clean = String(rawProduct || '').trim().toLowerCase();
   if (clean === 'ide' || clean === 'desktop' || clean === 'both') return clean;
@@ -1011,7 +1019,7 @@ export async function ensureDesktopLaunchEntriesConfigured({
   allowInTest = false,
 } = {}) {
   const normProd = normalizeLauncherProduct(product, 'desktop');
-  if (lsRuntimeEndpoint.addr === 'test.invalid' && !allowInTest) {
+  if (isLauncherTestSandbox() && !allowInTest) {
     return {
       checked: false,
       updated: false,
@@ -1923,7 +1931,7 @@ export async function createMacOsLaunchWrapper({
   fsOps = null,
   allowInTest = false,
 } = {}) {
-  if (lsRuntimeEndpoint.addr === 'test.invalid' && !allowInTest) {
+  if (isLauncherTestSandbox() && !allowInTest) {
     return { ok: false, status: 403, error: 'Disabled in test sandbox' };
   }
   if (platform !== 'darwin') {
@@ -2126,7 +2134,7 @@ export function removeMacOsLaunchWrapper({
   fsOps = null,
   allowInTest = false,
 } = {}) {
-  if (lsRuntimeEndpoint.addr === 'test.invalid' && !allowInTest) {
+  if (isLauncherTestSandbox() && !allowInTest) {
     return { ok: false, status: 403, error: 'Disabled in test sandbox' };
   }
   if (platform !== 'darwin') {
@@ -2182,7 +2190,7 @@ export async function triggerDesktopHostRelaunch({
   mkdirFn = mkdirSync,
   allowInTest = false,
 } = {}) {
-  if (lsRuntimeEndpoint.addr === 'test.invalid' && !allowInTest) {
+  if (isLauncherTestSandbox() && !allowInTest) {
     return { ok: false, status: 403, error: 'Disabled in test sandbox' };
   }
 

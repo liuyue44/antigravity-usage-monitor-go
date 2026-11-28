@@ -4,7 +4,7 @@
  * 设计原因：
  * Antigravity IDE 默认关闭了 UI Sidecar 管理器 (`enable-sidecars = false`)，不会启动 `sidecar.json`。
  * 通过将本文件注册为插件内置的 0 工具 MCP Stdio 服务：
- * 1. `agy --hub` 启动或启用插件时会自动拉起本进程，从而托管启动 `bridge-daemon.mjs` 将胶囊挂载至 IDE 顶栏；
+ * 1. 没有新鲜的 Sidecar 租约时，托管启动 `bridge-daemon.mjs` 将胶囊挂载至 IDE 顶栏；
  * 2. `tools/list` 返回空数组 `[]`，不注入任何工具定义，消耗 0 个上下文 Token；
  * 3. 用户在 Customizations 中关闭插件开关或退出 IDE 时，`agy --hub` 关闭 `stdin`，
  *    本进程立即通知 `bridge-daemon.mjs` 卸载窗口顶栏组件并干净退出。
@@ -14,6 +14,8 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { BRIDGE_LEASE_FILE, hasFreshSidecarLease } from './backend/bridge-lease.mjs';
 
 const PANEL_DIR = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MANIFEST_PATH = join(dirname(dirname(PANEL_DIR)), 'plugin.json');
@@ -270,8 +272,32 @@ function startMcpHostSupervisor() {
   let shuttingDown = false;
   let daemonChild = null;
   let respawnTimer = null;
+  let leaseWatchTimer;
+  let yieldedChild = null;
+  let yieldTimeout;
   let rapidCrashCount = 0;
   let lastSpawnMs = 0;
+
+  function reconcileDaemon() {
+    if (shuttingDown) return;
+    let sidecarActive = false;
+    try {
+      sidecarActive = hasFreshSidecarLease(JSON.parse(readFileSync(BRIDGE_LEASE_FILE, 'utf8')));
+    } catch {
+      // The lease may not exist yet or may be replaced between reads.
+    }
+    if (sidecarActive) {
+      const child = daemonChild;
+      if (child && child !== yieldedChild) {
+        yieldedChild = child;
+        child.stdin.end();
+        yieldTimeout = setTimeout(() => child.kill(), 1800);
+        yieldTimeout.unref?.();
+      }
+    } else if (!daemonChild && !respawnTimer) {
+      spawnDaemon();
+    }
+  }
 
   function spawnDaemon() {
     if (shuttingDown) return;
@@ -295,11 +321,17 @@ function startMcpHostSupervisor() {
       }
     });
 
-    child.on('exit', (code) => {
+    child.stdin.on('error', () => {}); // The daemon can exit before EOF is delivered.
+    child.once('close', (code) => {
+      const yielded = child === yieldedChild;
+      if (yielded) {
+        clearTimeout(yieldTimeout);
+        yieldedChild = null;
+      }
       if (daemonChild === child) {
         daemonChild = null;
       }
-      if (shuttingDown) return;
+      if (shuttingDown || yielded) return;
 
       const ranDurationMs = Date.now() - lastSpawnMs;
       let delayMs = code === 0 ? 120 : 350;
@@ -313,7 +345,7 @@ function startMcpHostSupervisor() {
       if (respawnTimer) clearTimeout(respawnTimer);
       respawnTimer = setTimeout(() => {
         respawnTimer = null;
-        spawnDaemon();
+        reconcileDaemon();
       }, delayMs);
     });
 
@@ -325,6 +357,7 @@ function startMcpHostSupervisor() {
   function shutdownSupervisor() {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(leaseWatchTimer);
     if (respawnTimer) {
       clearTimeout(respawnTimer);
       respawnTimer = null;
@@ -344,14 +377,13 @@ function startMcpHostSupervisor() {
     }, 1800);
     forceExitTimer.unref?.();
 
-    child.once('exit', () => {
+    child.once('close', () => {
       clearTimeout(forceExitTimer);
       process.exit(0);
     });
 
     try {
-      child.stdin?.write('SHUTDOWN_DISPOSE\n');
-      child.stdin?.end();
+      if (child !== yieldedChild) child.stdin.end('SHUTDOWN_DISPOSE\n');
     } catch {
       try {
         child.kill();
@@ -447,16 +479,12 @@ function startMcpHostSupervisor() {
   process.on('SIGINT', shutdownSupervisor);
   process.stdin.resume();
 
-  void shouldSkipDaemonForParentProcess(process.ppid, { platform: process.platform })
+  void shouldSkipDaemonForParentProcess()
     .then((skipDaemon) => {
-      if (!shuttingDown && !skipDaemon) {
-        spawnDaemon();
-      }
-    })
-    .catch(() => {
-      if (!shuttingDown) {
-        spawnDaemon();
-      }
+      if (shuttingDown || skipDaemon) return;
+      // Give the sidecar time to publish its lease when both hosts start together.
+      leaseWatchTimer = setInterval(reconcileDaemon, 2000);
+      leaseWatchTimer.unref?.();
     });
 }
 

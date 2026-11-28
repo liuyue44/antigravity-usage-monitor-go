@@ -340,7 +340,7 @@ export function createTrajectoryCacheStore({
   }
 
   function flushTrajectoryCacheNow() {
-    ensureLoaded();
+    if (!loadedOnce) return true;
     cancelFlushTimer();
 
     if (useSqlite && sqliteLedger) {
@@ -382,6 +382,7 @@ export function createTrajectoryCacheStore({
       state.needsSave = false;
       return true;
     }
+    if (!state.needsSave) return true;
     const ok = doWriteJson(cacheFilePath, cacheObj);
     state.needsSave = !ok;
     if (ok) {
@@ -397,6 +398,10 @@ export function createTrajectoryCacheStore({
     if (!useSqlite && !cacheFilePath) {
       state.needsSave = false;
       return;
+    }
+    if (!useSqlite) {
+      ensureLoaded();
+      state.needsSave = true;
     }
     if (shouldBypassThrottleFn(allowThrottleInTest) || typeof setTimeout !== 'function') {
       flushTrajectoryCacheNow();
@@ -621,6 +626,7 @@ export function createTrajectoryCacheStore({
         }
       }
       cacheObj[cascadeId] = entry;
+      state.needsSave = true;
       if (lower) {
         byLower.set(lower, String(cascadeId));
       }
@@ -629,6 +635,8 @@ export function createTrajectoryCacheStore({
       ensureLoaded();
       const lower = String(cascadeId || '').toLowerCase();
       const canon = lower ? byLower.get(lower) : undefined;
+      if (!Object.hasOwn(cacheObj, canon || cascadeId)) return;
+      state.needsSave = true;
       if (canon && Object.prototype.hasOwnProperty.call(cacheObj, canon)) {
         delete cacheObj[canon];
       }
@@ -643,7 +651,6 @@ export function createTrajectoryCacheStore({
       }
     },
     hasPendingTrajectoryCacheSave() {
-      ensureLoaded();
       return state.needsSave;
     },
     /**

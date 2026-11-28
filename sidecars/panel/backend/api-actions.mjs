@@ -44,6 +44,7 @@ import {
   isContextWindowFeatureActive,
   isPlainObject,
   loadSettings,
+  normalizeStandalonePort,
   lsRuntimeEndpoint,
   normalizeFullSettings,
   normalizeModelDisplayMode,
@@ -121,6 +122,64 @@ export function setStandalonePortListener(listener) {
   standalonePortListener = typeof listener === 'function' ? listener : null;
 }
 
+export function startConfiguredStandalone(onRestart) {
+  const rawPort = String(process.env.USAGE_MONITOR_STANDALONE_PORT || '').trim();
+  const envPort = Number(rawPort);
+  const portPinned = rawPort !== '' && Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535;
+  let controller = null;
+  let desiredPort = 0;
+  let activePort = 0;
+  let retryTimer;
+  let stopped = false;
+  let chain = Promise.resolve();
+
+  function reconcile(port, retry = true) {
+    clearTimeout(retryTimer);
+    desiredPort = normalizeStandalonePort(port);
+    const nextPort = desiredPort;
+    chain = chain.then(async () => {
+      if (stopped || nextPort !== desiredPort || nextPort === activePort) return;
+      if (controller) {
+        const prev = controller;
+        controller = null;
+        activePort = 0;
+        await prev.stop();
+      }
+      if (!nextPort || stopped) return;
+      const { createStandaloneWebServer } = await import('./standalone-server.mjs');
+      const srv = createStandaloneWebServer({
+        host: process.env.USAGE_MONITOR_STANDALONE_HOST,
+        port: nextPort,
+        token: process.env.USAGE_MONITOR_STANDALONE_TOKEN,
+        onRestart,
+        skipStartupDiscovery: true,
+      });
+      const status = await srv.start();
+      controller = srv;
+      activePort = nextPort;
+      console.error(`[usage-monitor] Auto-hosted standalone Web UI at ${status.url}`);
+    }).catch((err) => {
+      if (err.code === 'EADDRINUSE' && retry && !stopped && desiredPort === nextPort) {
+        // The previous lease owner may still be closing its listener.
+        retryTimer = setTimeout(() => reconcile(nextPort, false), 1800);
+        retryTimer.unref?.();
+      } else {
+        console.error(`[usage-monitor] Auto-hosted standalone server skipped: ${err.message}`);
+      }
+    });
+  }
+
+  if (!portPinned) setStandalonePortListener(reconcile);
+  reconcile(portPinned ? envPort : loadSettings().standalonePort);
+  return async () => {
+    stopped = true;
+    clearTimeout(retryTimer);
+    setStandalonePortListener(null);
+    await chain;
+    await controller?.stop();
+  };
+}
+
 export { isLocalHostRequest, readLocalAsync };
 
 const MAX_SAFE_DATE_MS = 8_640_000_000_000_000;
@@ -162,7 +221,7 @@ function projectDisplayStep(st) {
   };
 }
 
-const MAX_DISPLAY_STEP_CACHE_ENTRIES = 16;
+const MAX_DISPLAY_STEP_CACHE_ENTRIES = 4;
 const displayStepsCache = new Map();
 const displayStepFields = Object.keys(
   projectDisplayStep({ anomaly: true, anomalySig: '', isReverted: true })
@@ -346,10 +405,18 @@ export async function executeTelemetryAction(data, opts = {}) {
   }
   const isScopedConsumptionPayload =
     payload?.scope === 'consumption' || payload?.scope === 'consumption-presets';
-  const responsePayload =
+  let responsePayload =
     !isScopedConsumptionPayload && data?.stepDetails === 'display'
       ? projectDisplayTelemetry(payload, data.stepRevision)
       : payload;
+  if (!force && rawScope === 'capsule') {
+    responsePayload = {
+      ...responsePayload,
+      scope: 'capsule',
+      consumption: undefined,
+      modelBreakdown: undefined,
+    };
+  }
   return {
     status: 200,
     contentType: 'application/json',
@@ -1361,7 +1428,7 @@ export async function dispatchBridgeApiRequest(pathname, method, data, opts = un
  *
  * @param {{ allowDynamicLs?: boolean, onRestart?: () => void }} [options]
  */
-export function bootWindowBridgeRuntime({ allowDynamicLs = false, onRestart = null } = {}) {
+export function bootWindowBridgeRuntime({ allowDynamicLs = false, onRestart = null, hostRole = 'sidecar' } = {}) {
   if (lsRuntimeEndpoint.addr === 'test.invalid') return null;
   if (!allowDynamicLs && !lsRuntimeEndpoint.addr) return null;
 
@@ -1399,6 +1466,7 @@ export function bootWindowBridgeRuntime({ allowDynamicLs = false, onRestart = nu
         ...(ctx?.endpointId !== undefined ? { endpointId: ctx.endpointId } : {}),
       }),
     readAssetFn: readLocalAsync,
+    hostRole,
     bootBundleVersion,
     onVersionDrift: triggerRestart,
   });

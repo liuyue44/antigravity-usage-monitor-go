@@ -334,7 +334,7 @@ export async function callLsRpc(method, body = {}, timeoutMs = 5000, endpoint = 
     );
   } catch (netErr) {
     if (lsRuntimeEndpoint.addr !== 'test.invalid') {
-      const refreshed = await ensureLsEndpointDiscovered({ force: true });
+      const refreshed = await ensureLsEndpointDiscovered({ force: true, respectCooldown: true });
       if (
         refreshed &&
         (lsRuntimeEndpoint.addr !== prevAddr || lsRuntimeEndpoint.csrfToken !== prevToken)
@@ -355,7 +355,7 @@ export async function callLsRpc(method, body = {}, timeoutMs = 5000, endpoint = 
   }
 
   if (!res.ok && (res.status === 401 || res.status === 403) && lsRuntimeEndpoint.addr !== 'test.invalid') {
-    const refreshed = await ensureLsEndpointDiscovered({ force: true });
+    const refreshed = await ensureLsEndpointDiscovered({ force: true, respectCooldown: true });
     if (
       refreshed &&
       (lsRuntimeEndpoint.addr !== prevAddr || lsRuntimeEndpoint.csrfToken !== prevToken)

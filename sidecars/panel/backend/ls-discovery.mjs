@@ -12,7 +12,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DAEMON_DIRS, lsRuntimeEndpoint, setLsRuntimeEndpoint } from './config.mjs';
 
-const LS_DISC_COOLDOWN_MS = 4000;
+const LS_DISC_COOLDOWN_MS = 15_000;
 
 const lsDiscoveryState = {
   inFlight: null,

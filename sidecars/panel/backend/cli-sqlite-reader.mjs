@@ -434,7 +434,7 @@ export function readLocalSummarySnapshot(productRoots = PRODUCT_DATA_ROOTS, { fo
     .join('\n');
 
   if (targets.length === 0) {
-    if (productRoots === PRODUCT_DATA_ROOTS) {
+    if (productRoots === PRODUCT_DATA_ROOTS && localSummaryMemo.available) {
       localSummaryMemo.sig = '';
       localSummaryMemo.byId.clear();
       localSummaryMemo.available = false;
@@ -753,7 +753,7 @@ export function readLocalSummarySnapshot(productRoots = PRODUCT_DATA_ROOTS, { fo
     localSummaryMemo.sideQuestionParents = nextSideQuestionParents;
     localSummaryMemo.refreshedAtMs = Date.now();
   } else if (rootsKey && localSummaryMemo.byRootsKey instanceof Map) {
-    if (!localSummaryMemo.byRootsKey.has(rootsKey) && localSummaryMemo.byRootsKey.size >= 8) {
+    if (!localSummaryMemo.byRootsKey.has(rootsKey) && localSummaryMemo.byRootsKey.size >= 3) {
       localSummaryMemo.byRootsKey.delete(localSummaryMemo.byRootsKey.keys().next().value);
     }
     localSummaryMemo.byRootsKey.delete(rootsKey);

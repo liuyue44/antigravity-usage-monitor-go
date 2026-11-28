@@ -2389,7 +2389,14 @@ test('provisions Antigravity CLI statusLine safely and renders live capsule from
         '-e',
         `const { buildTelemetryPayload } = await import(${JSON.stringify(builderUrl)});
          const p = await buildTelemetryPayload(${JSON.stringify(cid)}, false, { range: 'all' });
-         if (!p || !p.activeConversation) process.exit(2);`,
+         if (!p || !p.activeConversation) process.exit(2);
+         const { statSync } = await import('node:fs');
+         const { strictEqual } = await import('node:assert/strict');
+         const { CLI_STATUS_SNAPSHOT_FILE } = await import(${JSON.stringify(new URL('../backend/config.mjs', import.meta.url).href)});
+         const before = statSync(CLI_STATUS_SNAPSHOT_FILE, { bigint: true }).mtimeNs;
+         await buildTelemetryPayload(${JSON.stringify(cid)}, false, { range: 'all' });
+         strictEqual(statSync(CLI_STATUS_SNAPSHOT_FILE, { bigint: true }).mtimeNs, before,
+           'unchanged idle CLI snapshot is not rewritten');`,
       ],
       {
         env: {

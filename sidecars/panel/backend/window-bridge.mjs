@@ -22,6 +22,12 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { writeTextFileAtomicSync } from './fs-atomic.mjs';
 import {
+  BRIDGE_LEASE_FILE,
+  BRIDGE_LEASE_TTL_MS,
+  BRIDGE_LEASE_PEER_TTL_MS,
+  isBridgeLeasePidAlive,
+} from './bridge-lease.mjs';
+import {
   BRIDGE_API_PATHS,
   CONTEXT_WINDOWS_GLOBAL_KEY,
   LOCAL_ENDPOINT_ID,
@@ -40,7 +46,6 @@ import {
 } from '../shared/host-theme.mjs';
 import { parseIdeRemoteAuthority } from '../shared/workspace-uri.mjs';
 import {
-  DATA_DIR,
   computeRuntimeCodeVersion,
   isContextWindowFeatureActive,
   loadJson,
@@ -1490,6 +1495,7 @@ export function createWindowBridgeController(options) {
     homeDir = homedir(),
     pollIntervalMs = 3000,
     fastPollIntervalMs = 1500,
+    hostRole = env.USAGE_MONITOR_HOST_PPID ? 'daemon' : 'sidecar',
     cdpTimeoutMs = 3500,
     bootBundleVersion = '',
     onVersionDrift = null,
@@ -1528,17 +1534,6 @@ export function createWindowBridgeController(options) {
     },
   });
   const ideSshCoordinator = createIdeRemoteSshCoordinator(ideRemoteSshOptions || {});
-
-  function isPidAlive(pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    if (pid === process.pid) return true;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err) {
-      return err?.code === 'EPERM';
-    }
-  }
 
   let server = null;
   let serverStartPromise = null;
@@ -1631,8 +1626,6 @@ export function createWindowBridgeController(options) {
     if (desktopExecInfo.found && !ideExecInfo.found && !argvConfigured) return 'desktop';
     return 'auto';
   }
-  const hostRole = env?.USAGE_MONITOR_HOST_PPID ? 'daemon' : 'sidecar';
-  const LEASE_PEER_TTL_MS = 30_000;
   const LEASE_PEER_HEARTBEAT_MS = 10_000;
   const MAX_LEASE_PEERS = 32;
   let lastPeerTouchMs = 0;
@@ -1645,8 +1638,8 @@ export function createWindowBridgeController(options) {
       if (!Number.isInteger(pid) || pid <= 0 || pid === excludePid) continue;
       const updatedAtMs = Number(entry?.updatedAtMs || 0);
       const ageMs = now - updatedAtMs;
-      if (!(updatedAtMs > 0 && ageMs >= 0 && ageMs < LEASE_PEER_TTL_MS)) continue;
-      if (!isPidAlive(pid)) continue;
+      if (!(updatedAtMs > 0 && ageMs >= 0 && ageMs < BRIDGE_LEASE_PEER_TTL_MS)) continue;
+      if (!isBridgeLeasePidAlive(pid)) continue;
       valid.push([
         String(pid),
         {
@@ -1680,10 +1673,8 @@ export function createWindowBridgeController(options) {
     if (!leaseFilePath) return;
     const now = Date.now();
     const peers = buildMergedLeasePeers(baseLease, { includeSelf, now });
-    saveJson(leaseFilePath, {
-      ...payload,
-      peers,
-    });
+    const lease = { ...payload, peers };
+    return saveJson(leaseFilePath, lease) ? lease : null;
   }
 
   function touchSelfPeerInLease({ force = false } = {}) {
@@ -1708,7 +1699,7 @@ export function createWindowBridgeController(options) {
   function hasOtherLiveUsageMonitorHost(currentLease = null) {
     const lease = currentLease ?? (leaseFilePath ? loadJson(leaseFilePath, null) : null);
     const leasePid = Number(lease?.pid || 0);
-    if (leasePid > 0 && leasePid !== process.pid && isPidAlive(leasePid)) {
+    if (leasePid > 0 && leasePid !== process.pid && isBridgeLeasePidAlive(leasePid)) {
       return true;
     }
     if (typeof hasOtherHostAliveFn === 'function') {
@@ -1728,7 +1719,7 @@ export function createWindowBridgeController(options) {
     const lease = loadJson(leaseFilePath, null);
     const leasePid = Number(lease?.pid || 0);
     const leaseAgeMs = Date.now() - Number(lease?.updatedAtMs || 0);
-    if (!(leasePid > 0 && leasePid !== process.pid && leaseAgeMs >= 0 && leaseAgeMs < 9000 && isPidAlive(leasePid))) {
+    if (!(leasePid > 0 && leasePid !== process.pid && leaseAgeMs >= 0 && leaseAgeMs < BRIDGE_LEASE_TTL_MS && isBridgeLeasePidAlive(leasePid))) {
       return false;
     }
     const myVerStr = String(curBundleVersion || getBundleVersionFn() || '');
@@ -1768,8 +1759,10 @@ export function createWindowBridgeController(options) {
   let cachedHostI18nApply = { revision: '', bootId: '', expr: '' };
   const cachedBackendCtxModelsByEndpoint = new Map();
   const targetClassifyCache = new Map();
+  let hostThemeProbeExpression;
   let lastDetectedHostTheme = null;
   let lastPassiveThemeProbeMs = 0;
+  const ideRouteMemo = new Map();
   let lastBridgeHttpActivityMs = 0;
   let consecutiveActiveCdpMisses = 0;
   let nodeDepsPromise = null;
@@ -2084,14 +2077,8 @@ export function createWindowBridgeController(options) {
       const addr = srv.address();
       bridgePort = typeof addr === 'object' && addr ? Number(addr.port || 0) : 0;
       server = srv;
-      if (leaseFilePath && bridgePort > 0 && !hasActiveExternalLeaderLease()) {
-        saveLeaseWithPeers({
-          pid: process.pid,
-          bundleVersion: String(getBundleVersionFn() || ''),
-          bridgePort,
-          bridgeToken,
-          updatedAtMs: Date.now(),
-        });
+      if (!stopped && leaseFilePath && bridgePort > 0 && !hasActiveExternalLeaderLease()) {
+        persistLeaderLease(loadJson(leaseFilePath, null), String(getBundleVersionFn() || ''));
       }
       return { port: bridgePort, token: bridgeToken };
     })().finally(() => {
@@ -2305,33 +2292,42 @@ export function createWindowBridgeController(options) {
       canRelaunch: Boolean(canRelaunch),
       updatedAtMs: Date.now(),
     };
-    if (leasedBySelf && leaseFilePath) {
-      const sig = computeLeaseSignature(lastBridgeStatus, lastDetectedHostTheme);
-      if (sig !== lastPersistedLeaseSig) {
-        lastPersistedLeaseSig = sig;
-        saveLeaseWithPeers(
-          {
-            pid: process.pid,
-            bundleVersion,
-            bridgePort: bridgePort > 0 ? bridgePort : Number(prevLease?.bridgePort || 0) || undefined,
-            bridgeToken: bridgeToken || String(prevLease?.bridgeToken || '') || undefined,
-            syncState: lastBridgeStatus.state,
-            aliveCount: lastBridgeStatus.aliveCount,
-            targets: lastBridgeStatus.targets,
-            argvUpdatedThisBoot: lastBridgeStatus.argvUpdatedThisBoot,
-            argvConfigured: lastBridgeStatus.argvConfigured,
-            launcherConfigured: lastBridgeStatus.launcherConfigured,
-            hasReadOnlyShortcuts: lastBridgeStatus.hasReadOnlyShortcuts,
-            stalePortDetected: lastBridgeStatus.stalePortDetected,
-            targetProduct: lastBridgeStatus.targetProduct,
-            canRelaunch: lastBridgeStatus.canRelaunch,
-            ...(lastDetectedHostTheme ? { hostTheme: lastDetectedHostTheme } : {}),
-            updatedAtMs: Date.now(),
-          },
-          { baseLease: prevLease }
-        );
-      }
+    if (leasedBySelf && !stopped) persistLeaderLease(prevLease, bundleVersion);
+  }
+
+  function persistLeaderLease(prevLease, bundleVersion) {
+    const now = Date.now();
+    const st = lastBridgeStatus;
+    const sig = computeLeaseSignature(st, lastDetectedHostTheme);
+    const port = bridgePort || prevLease?.bridgePort;
+    const token = bridgeToken || prevLease?.bridgeToken;
+    if (prevLease?.pid === process.pid && prevLease.role === hostRole &&
+        prevLease.bundleVersion === bundleVersion && prevLease.bridgePort === port &&
+        prevLease.bridgeToken === token && now - prevLease.updatedAtMs < BRIDGE_LEASE_TTL_MS / 2 &&
+        sig === lastPersistedLeaseSig) {
+      return prevLease;
     }
+    const lease = saveLeaseWithPeers({
+      pid: process.pid,
+      role: hostRole,
+      bundleVersion,
+      bridgePort: port,
+      bridgeToken: token,
+      syncState: st.state,
+      aliveCount: st.aliveCount,
+      targets: st.targets,
+      argvUpdatedThisBoot: st.argvUpdatedThisBoot,
+      argvConfigured: st.argvConfigured,
+      launcherConfigured: st.launcherConfigured,
+      hasReadOnlyShortcuts: st.hasReadOnlyShortcuts,
+      stalePortDetected: st.stalePortDetected,
+      targetProduct: st.targetProduct,
+      canRelaunch: st.canRelaunch,
+      ...(lastDetectedHostTheme ? { hostTheme: lastDetectedHostTheme } : {}),
+      updatedAtMs: now,
+    }, { baseLease: prevLease });
+    if (lease) lastPersistedLeaseSig = sig;
+    return lease;
   }
 
   function provisionHostLaunchersOnce({ fastCheckIfActive = false, targetEnabled = true } = {}) {
@@ -2455,7 +2451,7 @@ export function createWindowBridgeController(options) {
     return { verified: false, rules: {}, catalog: null };
   }
 
-  async function runSyncInternal({ forceReinject = false } = {}) {
+  async function runSyncInternal({ forceReinject = false, steady = false } = {}) {
     if (stopped) return { ok: false, reason: 'stopped' };
     const bundleVersion = String(getBundleVersionFn() || '');
     if (bootBundleVersion && bundleVersion && bundleVersion !== String(bootBundleVersion)) {
@@ -2487,16 +2483,12 @@ export function createWindowBridgeController(options) {
 
     let leasedBySelf = false;
     let currentLease = null;
-    if (
-      (enabled || needsAnyCdpContext || needsCloudCodeProxy || needsHostI18n) &&
-      leaseFilePath &&
-      !forceReinject
-    ) {
+    if (leaseFilePath && !forceReinject) {
       const lease = loadJson(leaseFilePath, null);
       currentLease = lease;
       const leasePid = Number(lease?.pid || 0);
       const leaseAgeMs = Date.now() - Number(lease?.updatedAtMs || 0);
-      if (leasePid > 0 && leasePid !== process.pid && leaseAgeMs >= 0 && leaseAgeMs < 9000 && isPidAlive(leasePid)) {
+      if (leasePid > 0 && leasePid !== process.pid && leaseAgeMs >= 0 && leaseAgeMs < BRIDGE_LEASE_TTL_MS && isBridgeLeasePidAlive(leasePid)) {
         const leaseVerNum = Number(lease?.bundleVersion) || 0;
         const myVerNum = Number(bundleVersion) || 0;
         if (leaseVerNum > myVerNum) {
@@ -2543,52 +2535,12 @@ export function createWindowBridgeController(options) {
             if (hydratedTheme) lastDetectedHostTheme = hydratedTheme;
           }
           touchSelfPeerInLease();
-          return { ok: true, enabled: true, reason: 'follower_yield', leaderPid: leasePid, injected: 0 };
+          return { ok: true, enabled, reason: 'follower_yield', leaderPid: leasePid, injected: 0 };
         }
       }
       leasedBySelf = true;
-      const mergedLauncherConfigured = Boolean(argvConfigured || launcherConfigured);
-      const effectiveTopReadOnly = resolveEffectiveReadOnlyShortcuts();
-      const topLeaseStatus = {
-        state: lastBridgeStatus.state,
-        aliveCount: lastBridgeStatus.aliveCount,
-        targets: lastBridgeStatus.targets,
-        argvUpdatedThisBoot: Boolean(argvUpdatedThisBoot),
-        launcherConfigured: mergedLauncherConfigured,
-        hasReadOnlyShortcuts: Boolean(effectiveTopReadOnly),
-        stalePortDetected: Boolean(lastStalePortDetected),
-        targetProduct: lastTargetProduct || 'auto',
-        canRelaunch: Boolean(canRelaunch),
-      };
-      const topSig = computeLeaseSignature(topLeaseStatus, lastDetectedHostTheme);
-      if (
-        leasePid !== process.pid ||
-        leaseAgeMs >= 3500 ||
-        topSig !== lastPersistedLeaseSig ||
-        !lastPersistedLeaseSig
-      ) {
-        lastPersistedLeaseSig = topSig;
-        saveLeaseWithPeers(
-          {
-            pid: process.pid,
-            bundleVersion,
-            bridgePort: bridgePort > 0 ? bridgePort : Number(lease?.bridgePort || 0) || undefined,
-            bridgeToken: bridgeToken || String(lease?.bridgeToken || '') || undefined,
-            syncState: topLeaseStatus.state,
-            aliveCount: topLeaseStatus.aliveCount,
-            targets: topLeaseStatus.targets,
-            argvUpdatedThisBoot: topLeaseStatus.argvUpdatedThisBoot,
-            argvConfigured: mergedLauncherConfigured,
-            launcherConfigured: mergedLauncherConfigured,
-            hasReadOnlyShortcuts: topLeaseStatus.hasReadOnlyShortcuts,
-            stalePortDetected: topLeaseStatus.stalePortDetected,
-            targetProduct: topLeaseStatus.targetProduct,
-            canRelaunch: topLeaseStatus.canRelaunch,
-            ...(lastDetectedHostTheme ? { hostTheme: lastDetectedHostTheme } : {}),
-            updatedAtMs: Date.now(),
-          },
-          { baseLease: lease }
-        );
+      if (leasePid !== process.pid) {
+        currentLease = persistLeaderLease(lease, bundleVersion);
       }
     }
 
@@ -2772,7 +2724,7 @@ export function createWindowBridgeController(options) {
       return { ok: true, enabled, reason: 'no_targets', injected: 0 };
     }
 
-    const hostThemeProbeExpr = buildHostThemeProbeSnippet();
+    const hostThemeProbeExpr = (hostThemeProbeExpression ??= buildHostThemeProbeSnippet());
 
     if (
       !enabled &&
@@ -2786,7 +2738,7 @@ export function createWindowBridgeController(options) {
     ) {
       const nowPassiveMs = Date.now();
       const themeTarget = targets.find((t) => !t.isIdeWorkbench && t.webSocketDebuggerUrl) || targets.find((t) => t.webSocketDebuggerUrl);
-      if (themeTarget?.webSocketDebuggerUrl && nowPassiveMs - lastPassiveThemeProbeMs >= 5000) {
+      if (themeTarget?.webSocketDebuggerUrl && nowPassiveMs - lastPassiveThemeProbeMs >= 20_000) {
         lastPassiveThemeProbeMs = nowPassiveMs;
         try {
           const themeRes = await evaluateOnTarget(themeTarget.webSocketDebuggerUrl, hostThemeProbeExpr, 1200);
@@ -2865,8 +2817,9 @@ export function createWindowBridgeController(options) {
     })()`;
 
     const nowClassifyMs = Date.now();
+    const classifyTtlMs = steady ? 30_000 : 4000;
     const localHubInfo =
-      typeof getLocalHubPortsFn === 'function' ? getLocalHubPortsFn() : { allPorts: new Set(), httpsPorts: new Set(), csrfTokens: new Set() };
+      remoteSshEnabled ? getLocalHubPortsFn() : null;
     const probedByWsUrl = new Map();
     const desktopTargets = targets.filter((t) => !t.isIdeWorkbench && t.webSocketDebuggerUrl);
     const ideTargets = targets.filter((t) => t.isIdeWorkbench && t.webSocketDebuggerUrl);
@@ -2882,7 +2835,7 @@ export function createWindowBridgeController(options) {
         }
         const cacheKey = `${wsUrl}::${targetOriginKey}`;
         const cached = targetClassifyCache.get(cacheKey);
-        if (cached && nowClassifyMs - cached.ts < 4000) {
+        if (cached && nowClassifyMs - cached.ts < classifyTtlMs) {
           probedByWsUrl.set(wsUrl, cached.info);
           return;
         }
@@ -2901,7 +2854,7 @@ export function createWindowBridgeController(options) {
         const wsUrl = String(target.webSocketDebuggerUrl || '');
         const cacheKey = `ide::${wsUrl}::${String(target.url || '')}`;
         const cached = targetClassifyCache.get(cacheKey);
-        if (cached && nowClassifyMs - cached.ts < 4000) {
+        if (cached && nowClassifyMs - cached.ts < classifyTtlMs) {
           probedByWsUrl.set(wsUrl, cached.info);
           return;
         }
@@ -3365,7 +3318,7 @@ export function createWindowBridgeController(options) {
       try {
         const ov = ${windowOverlayRef};
         const br = ${windowBridgeRef};
-        const alive = Boolean(ov && typeof ov[${overlayMethods.ensureAlive}] === 'function' && ov[${overlayMethods.ensureAlive}]());
+        const alive = Boolean(ov && typeof ov[${overlayMethods.ensureAlive}] === 'function' && ov[${overlayMethods.ensureAlive}](${!steady}));
         const dockKind = String(ov?.[${overlayMethods.getDockKind}]?.() || '');
         const clientMountMode = String(ov?.[${overlayMethods.getMountMode}]?.() || '');
         const visible = ${WINDOW_VISIBLE_EXPR};
@@ -3492,6 +3445,25 @@ export function createWindowBridgeController(options) {
             });
         });
       });
+    }
+
+    async function resolveCurrentIdeRoute(target) {
+      const key = target.webSocketDebuggerUrl;
+      const signature = JSON.stringify([target.ideRouteCascadeId, target.ideChatTargets?.map(
+        (chat) => [chat.webSocketDebuggerUrl, chat.cascadeId]
+      )]);
+      const cached = ideRouteMemo.get(key);
+      if (steady && cached?.signature === signature && Date.now() - cached.at < 24_000) {
+        return cached.route;
+      }
+      const route = await resolveIdeWorkbenchRouteId(target);
+      ideRouteMemo.set(key, { signature, route, at: Date.now() });
+      return route;
+    }
+
+    const targetUrls = new Set(targets.map((target) => target.webSocketDebuggerUrl));
+    for (const key of ideRouteMemo.keys()) {
+      if (!targetUrls.has(key)) ideRouteMemo.delete(key);
     }
 
     let cachedAssets = null;
@@ -3702,14 +3674,14 @@ export function createWindowBridgeController(options) {
           if (chatComposerActive) {
             await disposeSingleTarget(target.webSocketDebuggerUrl);
           } else {
-            const ideRouteOverride = await resolveIdeWorkbenchRouteId(target);
+            const ideRouteOverride = await resolveCurrentIdeRoute(target);
             await syncSingleTarget(target, { ideRouteOverride });
           }
           continue;
         }
 
         const ideRouteOverride = target.isIdeWorkbench
-          ? await resolveIdeWorkbenchRouteId(target)
+          ? await resolveCurrentIdeRoute(target)
           : '';
         await syncSingleTarget(target, { ideRouteOverride });
       } catch {
@@ -3789,10 +3761,14 @@ export function createWindowBridgeController(options) {
   function scheduleNextPoll() {
     if (stopped) return;
     if (pollTimer) clearTimeout(pollTimer);
-    const delayMs = cdpFallbackActive ? fastPollIntervalMs : pollIntervalMs;
+    // CDP transports still have to drain their RPC queue before the client times out.
+    const steady = !cdpFallbackActive && (lastBridgeStatus.state === 'disabled' ||
+      (lastBridgeStatus.state === 'active' && lastBridgeStatus.aliveCount >= lastBridgeStatus.targets &&
+        consecutiveActiveCdpMisses === 0));
+    const delayMs = cdpFallbackActive ? fastPollIntervalMs : steady ? 12_000 : pollIntervalMs;
     pollTimer = setTimeout(() => {
       pollTimer = null;
-      syncAllWindows()
+      syncAllWindows({ steady })
         .catch(() => {})
         .finally(() => {
           scheduleNextPoll();
@@ -3837,6 +3813,7 @@ export function createWindowBridgeController(options) {
   }
 
   async function stop({ disposeWindows = false } = {}) {
+    stopped = true;
     if (initialTimer) {
       clearTimeout(initialTimer);
       initialTimer = null;
@@ -3916,6 +3893,7 @@ export function createWindowBridgeController(options) {
     lastBridgeHttpActivityMs = 0;
     consecutiveActiveCdpMisses = 0;
     portProber.clearCache();
+    ideRouteMemo.clear();
     ideSshCoordinator.disposeAll();
     if (leaseFilePath && !leaseReleasedInStop) {
       const curLease = loadJson(leaseFilePath, null);
@@ -4132,7 +4110,7 @@ export function getDefaultWindowBridgeStatus() {
 export function startDefaultWindowBridge(options) {
   if (!defaultBridgeController) {
     defaultBridgeController = createWindowBridgeController({
-      leaseFilePath: join(DATA_DIR, 'window-bridge-lease.json'),
+      leaseFilePath: BRIDGE_LEASE_FILE,
       bindRemoteRpcInvoker: true,
       manageCloudCodeProxy: true,
       ...options,

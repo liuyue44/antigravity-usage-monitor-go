@@ -35,6 +35,8 @@ const BACKEND_MODULE_FILES = [
   '../shared/workspace-uri.mjs',
   '../shared/prompt-clean.mjs',
   '../backend/fs-atomic.mjs',
+  '../backend/runtime-paths.mjs',
+  '../backend/bridge-lease.mjs',
   '../backend/context-windows.mjs',
   '../backend/http-helpers.mjs',
   '../backend/settings-schema.mjs',
@@ -124,6 +126,7 @@ export function backendHarness({
     const parsed = typeof s === 'string' ? JSON.parse(s) : s;
     state.saves.push({ path: p, data: parsed });
     if (norm.endsWith('settings.json')) {
+      if (state.settings !== parsed) state.settingsMtimeMs = (state.settingsMtimeMs || 1) + 1;
       state.settings = parsed;
     }
     if (norm.endsWith('remote_pricing_cache.json')) {
@@ -186,6 +189,9 @@ export function backendHarness({
     statSync:(p, opts)=>{
       const norm = String(p).replace(/\\/g, '/');
       if (opts?.throwIfNoEntry === false && !ctx.existsSync(p)) return undefined;
+      if (norm.endsWith('settings.json')) {
+        return { mtimeMs: state.settingsMtimeMs || 1, size: JSON.stringify(state.settings).length };
+      }
       if (norm.endsWith('/.system_generated/logs/transcript.jsonl')) {
         const m = norm.match(/\/brain\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/i);
         const lines = m && state.transcripts?.[m[1]];

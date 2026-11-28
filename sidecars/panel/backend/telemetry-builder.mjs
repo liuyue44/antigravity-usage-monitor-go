@@ -9,6 +9,7 @@
  * 5. 调用 `aggregateMultiWindowUsage` 完成全量多窗口聚合，并组装精简的前端遥测 JSON。
  */
 
+import { existsSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { LOCAL_ENDPOINT_ID } from '../shared/window-bridge-protocol.mjs';
 import { scaleBucketsExact } from '../shared/telemetry-display-rules.mjs';
@@ -22,6 +23,7 @@ import {
 } from '../trajectory-metrics.mjs';
 import {
   CLI_STATUS_SNAPSHOT_FILE,
+  loadJson,
   computeRuntimeCodeVersion,
   inFlightRequests,
   loadSettings,
@@ -69,8 +71,8 @@ import {
 } from './usage-aggregator.mjs';
 
 const MAX_RECENT_QUICK_STATS = 30;
-const MAX_CONVERSATION_ASSEMBLY_CACHE = 8;
-const MAX_TELEMETRY_SNAPSHOT_ENDPOINTS = 8;
+const MAX_CONVERSATION_ASSEMBLY_CACHE = 3;
+const MAX_TELEMETRY_SNAPSHOT_ENDPOINTS = 3;
 const POOL_PRIORITY_ORDER = ['Gemini', 'Argon', 'Carbon', 'Claude & GPT'];
 const inFlightTelemetrySources = new Map();
 const trajectoryModelFacts = new WeakMap();
@@ -985,6 +987,7 @@ async function readTelemetrySources(
       ? localSummaries.summariesObj
       : allTrajRes?.trajectorySummaries || {},
     summariesFromLocalDb: localSummaries.available,
+    localSummaryIndex: localSummaries.byId,
     summariesAvailable: Boolean(localSummaries.available || allTrajRes?.trajectorySummaries),
     sideQuestionParents: localSummaries.available ? localSummaries.sideQuestionParents : {},
     currentAccountName: accountScope,
@@ -1984,62 +1987,64 @@ export async function buildTelemetryPayloadInternal(
     poolObj.cycleWeekly = pStats?.cycleWeekly || createEmptyCycleSummary();
   }
 
-  const runningPoolKeys = new Set();
-  let hasUnknownRunningPool = false;
-  for (const rootConv of conversations) {
-    const isMainRunning = rootConv?.status === 'CASCADE_RUN_STATUS_RUNNING';
-    const rawSubs = Array.isArray(rootConv?.subagents) ? rootConv.subagents : [];
-    const runningSubs = rawSubs.filter((s) => s?.status === 'CASCADE_RUN_STATUS_RUNNING');
-    if (!isMainRunning && runningSubs.length === 0) continue;
+  if (settings.experimentalQuotaReservation !== false) {
+    const runningPoolKeys = new Set();
+    let hasUnknownRunningPool = false;
+    for (const rootConv of conversations) {
+      const isMainRunning = rootConv?.status === 'CASCADE_RUN_STATUS_RUNNING';
+      const rawSubs = Array.isArray(rootConv?.subagents) ? rootConv.subagents : [];
+      const runningSubs = rawSubs.filter((s) => s?.status === 'CASCADE_RUN_STATUS_RUNNING');
+      if (!isMainRunning && runningSubs.length === 0) continue;
 
-    const recordRunningPool = (cid) => {
-      const entry = findTrajectoryCacheEntry(cid, cacheStore);
-      const steps = Array.isArray(entry?.steps) ? entry.steps : [];
-      const lastStep = steps.length > 0 ? steps[steps.length - 1] : null;
-      if (!lastStep) {
-        hasUnknownRunningPool = true;
-        return;
-      }
-      const mInfo = resolveStepModel(lastStep);
-      const { activePoolKey: pKey } = resolveActivePoolKeyFromStep(
-        {
-          modelKey: lastStep.modelKey || mInfo.modelId || 'unknown',
-          family: mInfo.family,
-          modelLabel: mInfo.label,
-          modelShort: mInfo.shortName,
-          modelUpstream: mInfo.modelId,
-        },
-        quotaPoolsMap
-      );
-      if (pKey && pKey !== 'Unknown') {
-        runningPoolKeys.add(pKey);
-      } else {
-        hasUnknownRunningPool = true;
-      }
-    };
+      const recordRunningPool = (cid) => {
+        const entry = findTrajectoryCacheEntry(cid, cacheStore);
+        const steps = Array.isArray(entry?.steps) ? entry.steps : [];
+        const lastStep = steps.length > 0 ? steps[steps.length - 1] : null;
+        if (!lastStep) {
+          hasUnknownRunningPool = true;
+          return;
+        }
+        const mInfo = resolveStepModel(lastStep);
+        const { activePoolKey: pKey } = resolveActivePoolKeyFromStep(
+          {
+            modelKey: lastStep.modelKey || mInfo.modelId || 'unknown',
+            family: mInfo.family,
+            modelLabel: mInfo.label,
+            modelShort: mInfo.shortName,
+            modelUpstream: mInfo.modelId,
+          },
+          quotaPoolsMap
+        );
+        if (pKey && pKey !== 'Unknown') {
+          runningPoolKeys.add(pKey);
+        } else {
+          hasUnknownRunningPool = true;
+        }
+      };
 
-    if (isMainRunning) recordRunningPool(rootConv.cascadeId);
-    for (const sub of runningSubs) {
-      recordRunningPool(sub.cascadeId);
+      if (isMainRunning) recordRunningPool(rootConv.cascadeId);
+      for (const sub of runningSubs) {
+        recordRunningPool(sub.cascadeId);
+      }
     }
+
+    const localScanIncomplete = Boolean(
+      (!isRemote && getLocalCacheRebuildStatus()?.active) ||
+        (deferredCascadeIds instanceof Set && deferredCascadeIds.size > 0)
+    );
+
+    updatePoolQuotaReservationEstimates({
+      endpointId,
+      accountScope: accountScope || '',
+      quotaPoolsMap,
+      poolCycleStats,
+      runningPoolKeys,
+      hasUnknownRunningPool,
+      localScanIncomplete,
+      quotaFetchedAtMs: officialQuotaInfo?.fetchedAtMs || 0,
+      nowMs: Date.now(),
+    });
   }
-
-  const localScanIncomplete = Boolean(
-    (!isRemote && getLocalCacheRebuildStatus()?.active) ||
-      (deferredCascadeIds instanceof Set && deferredCascadeIds.size > 0)
-  );
-
-  updatePoolQuotaReservationEstimates({
-    endpointId,
-    accountScope: accountScope || '',
-    quotaPoolsMap,
-    poolCycleStats,
-    runningPoolKeys,
-    hasUnknownRunningPool,
-    localScanIncomplete,
-    quotaFetchedAtMs: officialQuotaInfo?.fetchedAtMs || 0,
-    nowMs: Date.now(),
-  });
 
   // 6. 组装当前活跃配额池与每周限额视图数据
   const { activePoolQuota, weeklyQuota } = buildActivePoolAndWeeklyQuotas({
@@ -2591,12 +2596,9 @@ export async function buildTelemetryPayloadInternal(
       },
     });
 
-    if (!isRemote && lsRuntimeEndpoint.addr !== 'test.invalid') {
-      try {
-        saveJson(CLI_STATUS_SNAPSHOT_FILE, buildCliStatusSnapshot(finalPayload, Date.now()));
-      } catch {
-        // 快照落盘属于旁路辅助能力，任何异常绝不阻断主遥测响应
-      }
+    if (!isRemote && lsRuntimeEndpoint.addr !== 'test.invalid' &&
+        settings.enableCliStatusLine !== false && finalPayload.cliStatusLine.configured) {
+      persistCliStatusSnapshot(finalPayload);
     }
   }
 
@@ -3063,6 +3065,29 @@ export function buildCliStatusSnapshot(finalPayload, updatedAtMs = Date.now()) {
       ...(sessionAnomalyCount > 0 ? { sessionAnomalyCount } : {}),
     },
   };
+}
+
+let lastCliSnapshot;
+function cliSnapshotContent({ updatedAtMs, quotas, ...status }) {
+  if (!quotas?.meta) return { ...status, quotas };
+  const { fetchedAtMs, ...meta } = quotas.meta;
+  return { ...status, quotas: { ...quotas, meta } };
+}
+
+function persistCliStatusSnapshot(payload) {
+  lastCliSnapshot ??= loadJson(CLI_STATUS_SNAPSHOT_FILE, null) || {};
+  const now = Date.now();
+  const next = buildCliStatusSnapshot(payload, now);
+  const age = now - (lastCliSnapshot.updatedAtMs || 0);
+  const keepLive = next.runningCount > 0 && age >= 12_000;
+  const keepQuota = next.quotas?.meta?.hasOfficialData && !next.quotas.meta.isStale &&
+    age >= 3 * 3600_000;
+  if (!keepLive && !keepQuota &&
+      isDeepStrictEqual(cliSnapshotContent(lastCliSnapshot), cliSnapshotContent(next)) &&
+      existsSync(CLI_STATUS_SNAPSHOT_FILE)) {
+    return;
+  }
+  if (saveJson(CLI_STATUS_SNAPSHOT_FILE, next)) lastCliSnapshot = next;
 }
 
 /**

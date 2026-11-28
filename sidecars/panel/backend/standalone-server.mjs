@@ -10,11 +10,8 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import {
-  dispatchBridgeApiRequest,
-  isLocalHostRequest,
-  readLocalAsync,
-} from './api-actions.mjs';
+import { dispatchBridgeApiRequest } from './api-actions.mjs';
+import { isLocalHostRequest, readCachedPanelAsset } from './http-helpers.mjs';
 import { loadSettings, lsRuntimeEndpoint, setLsRuntimeEndpoint } from './config.mjs';
 import { flushAllEndpointCachesNow } from './endpoint-registry.mjs';
 import { stopLocalBackgroundCacheRebuild } from './local-scanner.mjs';
@@ -452,7 +449,7 @@ function isSameOriginPostRequest(req) {
  *   lsAddr?: string,
  *   csrfToken?: string,
  *   handleApiRequest?: typeof dispatchBridgeApiRequest,
- *   readAssetFn?: typeof readLocalAsync,
+ *   readAssetFn?: typeof readCachedPanelAsset,
  *   onRestart?: (() => void) | null,
  *   skipStartupDiscovery?: boolean
  * }} [options]
@@ -479,7 +476,7 @@ export function createStandaloneWebServer(options = {}) {
     options.handleApiRequest ||
     ((pathname, method, data) =>
       dispatchBridgeApiRequest(pathname, method, data, { onRestart }));
-  const readAsset = options.readAssetFn || readLocalAsync;
+  const readAsset = options.readAssetFn || readCachedPanelAsset;
   const getSettings = typeof options.getSettingsFn === 'function' ? options.getSettingsFn : loadSettings;
 
   function resolveReqLocale(req) {

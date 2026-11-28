@@ -9,6 +9,7 @@
  * 5. 轻量 O(1) 状态机 + DATA_DIR 节流持久化（保留最近 500 条事件，重启及热更新后自动恢复）。
  */
 
+import { createHash } from 'node:crypto';
 import { parseIsoMs } from '../trajectory-metrics.mjs';
 import {
   QUOTA_RESERVATION_STATE_FILE,
@@ -1127,6 +1128,7 @@ export function createQuotaReservationTracker({ loadState = null, saveState = nu
   const eventLog = [];
   let hydrated = typeof loadState !== 'function';
   let lastPersistMs = 0;
+  let pendingSave = false;
   let batchingDepth = 0;
   let batchPendingEvent = null;
 
@@ -1246,12 +1248,19 @@ export function createQuotaReservationTracker({ loadState = null, saveState = nu
       }
       return;
     }
-    if (!isUrgent && lastPersistMs > 0 && nowMs - lastPersistMs < QR_PERSIST_MIN_INTERVAL_MS) {
-      return;
+    pendingSave = true;
+    if (isUrgent || !lastPersistMs || nowMs - lastPersistMs >= QR_PERSIST_MIN_INTERVAL_MS) {
+      flush(nowMs);
     }
-    lastPersistMs = nowMs;
+  }
+
+  function flush(nowMs = Date.now()) {
+    if (!pendingSave) return;
     try {
-      saveState(serializeState(nowMs));
+      if (saveState(serializeState(nowMs)) !== false) {
+        lastPersistMs = nowMs;
+        pendingSave = false;
+      }
     } catch {
       // 持久化失败不影响内存态主流程
     }
@@ -2317,6 +2326,8 @@ export function createQuotaReservationTracker({ loadState = null, saveState = nu
         const pending = batchPendingEvent;
         batchPendingEvent = null;
         persistIfNeeded(pending, nowMs);
+      } else if (batchingDepth === 0 && pendingSave && nowMs - lastPersistMs >= QR_PERSIST_MIN_INTERVAL_MS) {
+        flush(nowMs);
       }
     }
   }
@@ -2369,6 +2380,7 @@ export function createQuotaReservationTracker({ loadState = null, saveState = nu
     buckets.clear();
     eventLog.length = 0;
     lastPersistMs = 0;
+    pendingSave = false;
     batchingDepth = 0;
     batchPendingEvent = null;
     hydrated = true;
@@ -2378,6 +2390,7 @@ export function createQuotaReservationTracker({ loadState = null, saveState = nu
     observeBucket,
     updatePools,
     getLogSnapshot,
+    flush,
     reset,
     _buckets: buckets,
   };
@@ -2390,14 +2403,25 @@ function qrIsTestRuntime() {
   );
 }
 
+function quotaStateSignature({ savedAt, ...state }) {
+  return createHash('sha256').update(JSON.stringify(state)).digest('base64');
+}
+
+let lastQuotaStateSignature;
 const defaultQuotaReservationTracker = createQuotaReservationTracker({
   loadState: () => {
     if (qrIsTestRuntime()) return null;
-    return loadJson(QUOTA_RESERVATION_STATE_FILE, null);
+    const state = loadJson(QUOTA_RESERVATION_STATE_FILE, null);
+    if (state) lastQuotaStateSignature = quotaStateSignature(state);
+    return state;
   },
   saveState: (payload) => {
     if (qrIsTestRuntime()) return;
-    saveJson(QUOTA_RESERVATION_STATE_FILE, payload);
+    const signature = quotaStateSignature(payload);
+    if (signature === lastQuotaStateSignature) return true;
+    if (!saveJson(QUOTA_RESERVATION_STATE_FILE, payload)) return false;
+    lastQuotaStateSignature = signature;
+    return true;
   },
 });
 
@@ -2418,6 +2442,10 @@ export function getQuotaReservationLogSnapshot() {
 /**
  * 清空全局默认配额预占状态（供测试隔离使用）。
  */
+export function flushQuotaReservationNow() {
+  defaultQuotaReservationTracker.flush();
+}
+
 export function resetQuotaReservationState() {
   defaultQuotaReservationTracker.reset();
 }

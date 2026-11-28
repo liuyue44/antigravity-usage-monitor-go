@@ -61,6 +61,21 @@ const knownExistingTranscriptPaths = new Set();
 let knownBrainCascadeSet = null;
 let knownBrainCascadeSetRootsKey = '';
 
+const historyDirListingMemo = new Map();
+
+function readHistoryDirEntries(dir) {
+  const stat = statSync(dir, { throwIfNoEntry: false });
+  if (!stat) {
+    historyDirListingMemo.delete(dir);
+    return null;
+  }
+  const cached = historyDirListingMemo.get(dir);
+  if (stat.mtimeMs > 0 && cached?.mtimeMs === stat.mtimeMs) return cached.names;
+  const names = readdirSync(dir);
+  if (stat.mtimeMs > 0) historyDirListingMemo.set(dir, { mtimeMs: stat.mtimeMs, names });
+  return names;
+}
+
 /**
  * 联合扫描本地多端（Desktop / CLI / IDE）的 `conversations` 与 `brain/<id>/.system_generated/logs/transcript.jsonl`，
  * 按小写 `cascadeId` 归并关联磁盘文件路径，并汇报目录可读性与扫描完整性。
@@ -76,9 +91,10 @@ function scanLocalConversationFiles() {
       ? CONVERSATION_DIRS
       : [CONVERSATIONS_DIR];
   for (const dir of convDirs) {
-    if (!dir || !existsSync(dir)) continue;
+    if (!dir) continue;
     try {
-      const names = readdirSync(dir);
+      const names = readHistoryDirEntries(dir);
+      if (!names) continue;
       readableDirs.add(dir);
       for (const rawName of names) {
         const name = String(rawName || '');
@@ -142,9 +158,9 @@ function scanLocalConversationFiles() {
   const annotationDirs = Array.isArray(ANNOTATION_DIRS) ? ANNOTATION_DIRS : [];
   if (annotationDirs.length > 0 && map.size > 0) {
     for (const annDir of annotationDirs) {
-      if (!annDir || !existsSync(annDir)) continue;
+      if (!annDir) continue;
       try {
-        for (const rawName of readdirSync(annDir)) {
+        for (const rawName of readHistoryDirEntries(annDir) || []) {
           const name = String(rawName || '');
           if (!name.toLowerCase().endsWith('.pbtxt')) continue;
           const cascadeId = name.slice(0, -6).toLowerCase();
@@ -862,6 +878,7 @@ export function collectAuthoritativeLiveCascadeIds(endpoint = null) {
   localSummaryMemo.sig = '';
   localSummaryMemo.byRootsKey.clear();
   brainDirListingMemo.clear();
+  historyDirListingMemo.clear();
   knownExistingTranscriptPaths.clear();
   const diskConvMap = discoverLocalConversationFiles();
   const localSnap = readLocalSummarySnapshot();
@@ -923,6 +940,7 @@ export function clearScannerRuntimeMemos(endpointId = null, { totalHint = 0, arm
   transcriptTailMemo.clear();
   swarmManifestMemo.clear();
   brainDirListingMemo.clear();
+  historyDirListingMemo.clear();
   knownExistingTranscriptPaths.clear();
   knownBrainCascadeSet = null;
   lastKnownLocalLiveCascadeIds = null;
@@ -2121,6 +2139,7 @@ function extractTrajectorySubagentMeta(trajRes, fallback = {}) {
 export async function enumerateAndSyncConversations({
   summariesObj = {},
   summariesFromLocalDb = false,
+  localSummaryIndex = null,
   summariesAvailable = false,
   sideQuestionParents = {},
   currentAccountName = '',
@@ -2294,7 +2313,7 @@ export async function enumerateAndSyncConversations({
     }
   }
 
-  const localSummaryByLower = isRemote ? new Map() : readLocalSummaryIndex();
+  const localSummaryByLower = isRemote ? new Map() : localSummaryIndex || readLocalSummaryIndex();
   const sqliteAvailable = isRemote ? false : hasBuiltinNodeSqlite();
   const observedLiveIds = new Set();
   for (const k of summariesByLower.keys()) observedLiveIds.add(k);
@@ -3019,7 +3038,7 @@ export async function enumerateAndSyncConversations({
 
             const metaChanged =
               !Array.isArray(prev?.subagentRefs) ||
-              JSON.stringify(prev?.subagentRefs) !== JSON.stringify(subagentRefs) ||
+              !isDeepStrictEqual(prev?.subagentRefs, subagentRefs) ||
               !isDeepStrictEqual(prev?.swarmMeta || null, cacheEntry.swarmMeta || null) ||
               !isDeepStrictEqual(
                 prev?.lastKnownStaticContext || null,
@@ -3042,9 +3061,8 @@ export async function enumerateAndSyncConversations({
               metaChanged ||
               !isDeepStrictEqual(prev.steps, mergedSteps);
 
-            if (!stepsChanged) cacheEntry.steps = prev.steps;
-            setEntry(conv.cascadeId, cacheEntry);
             if (stepsChanged) {
+              setEntry(conv.cascadeId, cacheEntry);
               cacheDirty = true;
             }
           } catch (err) {
@@ -3134,11 +3152,10 @@ export async function enumerateAndSyncConversations({
                   prev.title !== offlineEntry.title ||
                   Boolean(prev.wasRunning) !== isRunning ||
                   Boolean(prev.offlineSqliteTelemetry) !== Boolean(offlineEntry.offlineSqliteTelemetry) ||
-                  JSON.stringify(prev.subagentRefs || []) !== JSON.stringify(offlineEntry.subagentRefs || []) ||
+                  !isDeepStrictEqual(prev.subagentRefs || [], offlineEntry.subagentRefs || []) ||
                   !isDeepStrictEqual(prev.steps, offlineEntry.steps);
-                if (!changed) offlineEntry.steps = prev.steps;
-                setEntry(conv.cascadeId, offlineEntry);
                 if (changed) {
+                  setEntry(conv.cascadeId, offlineEntry);
                   cacheDirty = true;
                 }
               }

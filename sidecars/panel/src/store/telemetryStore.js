@@ -195,9 +195,9 @@ const CONSUMPTION_PRESET_KEYS = ['cycle', 'today', '24h', '7d', '14d', '30d', 'a
 const consumptionRangeCache = new Map();
 const conversationViewCache = new Map();
 let lastReceivedSteps = null;
-let loopActive = false;
-let loopIntervalMs = 2000;
 let loopTickFn = null;
+let loopNextDelay = null;
+let removeLoopListeners = null;
 let settingsRevision = 0;
 let settingsWriteChain = Promise.resolve();
 const pendingSettingsMutations = new Map();
@@ -1359,7 +1359,7 @@ export function resetTelemetryForEndpointSwitch() {
   });
 }
 
-export async function fetchTelemetry({ force = false } = {}) {
+export async function fetchTelemetry({ force = false, capsuleOnly = false } = {}) {
   if (!force && activeForceCount > 0) {
     return telemetryStore.getState().telemetry;
   }
@@ -1393,6 +1393,7 @@ export async function fetchTelemetry({ force = false } = {}) {
     if (current.customEndMs > 0) params.set('endMs', String(current.customEndMs));
   }
   if (force) params.set('force', '1');
+  if (!force && capsuleOnly && current.telemetry?.consumption) params.set('scope', 'capsule');
   params.set('stepDetails', 'display');
 
   if (force) {
@@ -1495,11 +1496,18 @@ async function requestTelemetry(params, force) {
     }
     consecutivePollFailures = 0;
 
+    const latestSt = telemetryStore.getState();
+    const capsuleOnly = payload?.scope === 'capsule';
+    if (capsuleOnly) {
+      delete payload.scope;
+      payload.consumption = latestSt.telemetry?.consumption;
+      payload.modelBreakdown = latestSt.telemetry?.modelBreakdown;
+    }
     let resolvedPayload = reconcileIncomingTelemetrySettings(payload, reqSettingsRev);
-    clearCachesIfRebuildFinished(telemetryStore.getState().telemetry, resolvedPayload);
+    clearCachesIfRebuildFinished(latestSt.telemetry, resolvedPayload);
     syncConsumptionCacheScope(resolvedPayload);
-    recordConversationViewToCache(resolvedPayload);
-    if (resolvedPayload?.consumption) {
+    if (!capsuleOnly) recordConversationViewToCache(resolvedPayload);
+    if (!capsuleOnly && resolvedPayload?.consumption) {
       recordConsumptionSliceToCache(resolvedPayload.consumption, resolvedPayload.modelBreakdown, {
         customStartMs: reqStartMs,
         customEndMs: reqEndMs,
@@ -1507,7 +1515,6 @@ async function requestTelemetry(params, force) {
       });
     }
 
-    const latestSt = telemetryStore.getState();
     const incomingRev = Number(resolvedPayload?.consumption?.revision || 0);
     const activePoolPref = latestSt.selectedCyclePool || 'all';
     const matchesCurrentRange =
@@ -1521,7 +1528,7 @@ async function requestTelemetry(params, force) {
     // 常规 2 秒轮询在途期间若用户已通过前端缓存瞬切到其他时间段，保留用户当前选中的范围不回跳，
     // 若后端 usageRevision 已推进则静默补发一次轻量范围校准。
     let needsSilentRangeRevalidate = false;
-    if (!force && !matchesCurrentRange && resolvedPayload?.consumption) {
+    if (!force && !capsuleOnly && !matchesCurrentRange && resolvedPayload?.consumption) {
       const activeKey = makeConsumptionRangeCacheKey(
         latestSt.selectedTimeRange,
         latestSt.customStartMs,
@@ -1605,11 +1612,8 @@ async function requestTelemetry(params, force) {
   } finally {
     if (force) {
       activeForceCount = Math.max(0, activeForceCount - 1);
-      if (activeForceCount === 0 && loopActive && loopTickFn && !pollTimer) {
-        const nextDelay = telemetryStore.getState().telemetry?.cacheRebuild?.active
-          ? Math.min(loopIntervalMs, 800)
-          : loopIntervalMs;
-        pollTimer = setTimeout(loopTickFn, nextDelay);
+      if (activeForceCount === 0 && loopTickFn && !pollTimer) {
+        pollTimer = setTimeout(loopTickFn, loopNextDelay());
       }
     }
   }
@@ -2580,41 +2584,65 @@ export async function triggerPluginUpdate() {
   return res;
 }
 
-export function startAsyncTelemetryLoop(intervalMs = 2000) {
-  stopAsyncTelemetryLoop();
-  loopActive = true;
-  loopIntervalMs = intervalMs;
+export function wakeTelemetryLoop() {
+  if (!loopTickFn || activeForceCount > 0) return;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(loopTickFn, 0);
+}
 
-  const resolveNextDelay = () => {
-    if (telemetryStore.getState().telemetry?.cacheRebuild?.active) {
-      return Math.min(loopIntervalMs, 800);
+export function startAsyncTelemetryLoop(intervalMs = 1800, isPanelVisible = () => true) {
+  stopAsyncTelemetryLoop();
+  const doc = typeof document !== 'undefined' ? document : null;
+  const win = typeof window !== 'undefined' ? window : null;
+  const isForeground = () => !doc?.hidden && doc?.hasFocus?.() !== false;
+  loopNextDelay = () => {
+    if (!isForeground()) return 25_000;
+    const telemetry = telemetryStore.getState().telemetry;
+    if (!isPanelVisible()) return 8000;
+    if (telemetry?.cacheRebuild?.active) return Math.min(intervalMs, 800);
+    if (telemetry?.activeConversation?.isRunning ||
+        telemetry?.activeConversation?.aggregated?.isRunning ||
+        telemetry?.runningConversations?.length) {
+      return intervalMs;
     }
-    if (isWindowOverlayMode() && typeof document !== 'undefined' && document.hidden) {
-      return Math.max(loopIntervalMs, 8000);
-    }
-    return loopIntervalMs;
+    return 6500;
   };
 
   const tick = async () => {
     pollTimer = null;
-    if (!loopActive) return;
-    await fetchTelemetry({ force: false });
-    if (!loopActive || activeForceCount > 0) return;
-    if (!pollTimer) {
-      pollTimer = setTimeout(tick, resolveNextDelay());
+    if (loopTickFn !== tick || activeForceCount > 0) return;
+    await fetchTelemetry({ capsuleOnly: !isPanelVisible() });
+    if (loopTickFn === tick && activeForceCount === 0 && !pollTimer) {
+      pollTimer = setTimeout(tick, loopNextDelay());
     }
   };
   loopTickFn = tick;
-
-  tick();
-  return () => {
-    stopAsyncTelemetryLoop();
+  const onForegroundChange = () => {
+    if (isForeground()) {
+      wakeTelemetryLoop();
+    } else if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(tick, loopNextDelay());
+    }
   };
+  doc?.addEventListener?.('visibilitychange', onForegroundChange);
+  win?.addEventListener?.('focus', wakeTelemetryLoop);
+  win?.addEventListener?.('blur', onForegroundChange);
+  removeLoopListeners = () => {
+    doc?.removeEventListener?.('visibilitychange', onForegroundChange);
+    win?.removeEventListener?.('focus', wakeTelemetryLoop);
+    win?.removeEventListener?.('blur', onForegroundChange);
+  };
+
+  void tick();
+  return stopAsyncTelemetryLoop;
 }
 
 export function stopAsyncTelemetryLoop() {
-  loopActive = false;
   loopTickFn = null;
+  loopNextDelay = null;
+  removeLoopListeners?.();
+  removeLoopListeners = null;
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;

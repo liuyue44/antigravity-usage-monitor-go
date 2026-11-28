@@ -246,7 +246,7 @@ function recordExportedDeclarationIdent(source, declKeywordIdx, onExport) {
  * @param {(name: string, isClauseExport: boolean) => void} [onExport]
  * @returns {string}
  */
-export function stripModuleSyntax(source, onImport, onExport, { stripComments = false } = {}) {
+export function stripModuleSyntax(source, onImport, onExport, { stripComments = false, compactWhitespace = false } = {}) {
   const len = source.length;
   let out = '';
   let i = 0;
@@ -289,17 +289,26 @@ export function stripModuleSyntax(source, onImport, onExport, { stripComments = 
   while (i < len) {
     const ch = source[i];
 
-    // Whitespace
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
-      out += ch;
-      i += 1;
+    // A line break can participate in ASI. Never compact inside a literal.
+    if (/[\s\u2028\u2029]/u.test(ch)) {
+      let end = i + 1;
+      while (end < len && /\s/u.test(source[end])) end += 1;
+      const ws = source.slice(i, end);
+      if (!compactWhitespace) {
+        out += ws;
+      } else if (/[\r\n\u2028\u2029]/u.test(ws)) {
+        if (!out.endsWith('\n')) out += '\n';
+      } else if (!/\s/u.test(out.at(-1) || ' ')) {
+        out += ' ';
+      }
+      i = end;
       continue;
     }
 
     // Line comment
     if (ch === '/' && source[i + 1] === '/') {
       let end = i + 2;
-      while (end < len && source[end] !== '\n') end += 1;
+      while (end < len && !/[\r\n\u2028\u2029]/u.test(source[end])) end += 1;
       if (!stripComments) out += source.slice(i, end);
       i = end;
       continue;
@@ -313,7 +322,8 @@ export function stripModuleSyntax(source, onImport, onExport, { stripComments = 
       if (!stripComments) {
         out += source.slice(i, end);
       } else {
-        out += source.slice(i, end).includes('\n') ? '\n' : ' ';
+        const separator = /[\r\n\u2028\u2029]/u.test(source.slice(i, end)) ? '\n' : ' ';
+        if (!out.endsWith(separator)) out += separator;
       }
       i = end;
       continue;
@@ -570,6 +580,39 @@ function validateBundleImport(
   }
 }
 
+function compactCss(source) {
+  let out = '';
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"') {
+      const end = skipSimpleString(source, i);
+      out += source.slice(i, end);
+      i = end;
+    } else if (ch === '\\') {
+      out += source.slice(i, i + 2);
+      i += 2;
+    } else if (ch === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      const end = close < 0 ? source.length : close + 2;
+      // Adjacent tokens can depend on a comment as a lexical separator.
+      if (out && end < source.length &&
+          !/[\s{};,]/.test(out.at(-1)) && !/[\s{};,]/.test(source[end])) out += '/**/';
+      i = end;
+    } else if (/[ \t\r\n\f]/.test(ch)) {
+      let end = i + 1;
+      while (end < source.length && /[ \t\r\n\f]/.test(source[end])) end += 1;
+      if (out && end < source.length && !/[{};]/.test(out.at(-1)) &&
+          source[end] !== '}') out += ' ';
+      i = end;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 export function buildBundle(panelDir = PANEL_DIR) {
   const cssOrder = [
     'src/styles/tokens.css',
@@ -587,12 +630,8 @@ export function buildBundle(panelDir = PANEL_DIR) {
   const cssBundle =
     cssOrder
       .map((rel) => {
-        const strippedCss = readFileSync(join(panelDir, rel), 'utf8')
-          .replace(/\r\n/g, '\n')
-          .replace(/\/\*[\s\S]*?\*\//g, '')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
-        return `/* --- ${rel} --- */\n${strippedCss}`;
+        const css = compactCss(readFileSync(join(panelDir, rel), 'utf8'));
+        return `/* --- ${rel} --- */\n${css}`;
       })
       .join('\n\n') + '\n';
 
@@ -680,13 +719,15 @@ export function buildBundle(panelDir = PANEL_DIR) {
 
   const bundledPaths = new Set();
   const outerExportedSymbols = new Set();
+  let localeKeys;
   const innerModules = jsOrder
     .map((rel) => {
       const path = resolve(panelDir, rel);
       if (bundledPaths.has(path)) throw new Error(`${rel}: duplicate entry in jsOrder`);
-      const raw = readFileSync(path, 'utf8')
-        .replace(/\r\n/g, '\n')
-        .replace(/^\s*\/\*\*[\s\S]*?\*\/\s*/, '');
+      let raw = readFileSync(path, 'utf8').replace(/^\s*\/\*\*[\s\S]*?\*\/\s*/, '');
+      if (rel === 'src/i18n/index.js') {
+        raw = raw.replace(/\breturn (I18N_MESSAGES_[A-Z_]+);/g, 'return $1();');
+      }
       const moduleImportedNames = new Set();
       const moduleImportAliases = new Map();
       const moduleLocalExports = new Map();
@@ -713,10 +754,8 @@ export function buildBundle(panelDir = PANEL_DIR) {
           }
           moduleLocalExports.set(name, localName);
         },
-        { stripComments: true }
-      )
-        .replace(/[ \t]+\n/g, '\n')
-        .replace(/\n{3,}/g, '\n\n');
+        { stripComments: true, compactWhitespace: true }
+      );
       bundledPaths.add(path);
       const exportEntries = [...moduleLocalExports.entries()];
       for (const [sym] of exportEntries) {
@@ -727,6 +766,17 @@ export function buildBundle(panelDir = PANEL_DIR) {
       );
       const bodyWithAliases =
         aliasLines.length > 0 ? `${aliasLines.join('\n')}\n${stripped.trim()}` : stripped.trim();
+      if (/^src\/i18n\/[a-z]{2}-[A-Z]{2}\.js$/.test(rel)) {
+        const [[name, binding]] = exportEntries;
+        const messages = new Script(`${bodyWithAliases}\n${binding}`, {
+          filename: rel,
+        }).runInNewContext({}, { timeout: 1000 });
+        localeKeys ??= Object.keys(messages);
+        const packed = Object.keys(messages).length === localeKeys.length &&
+          localeKeys.every((key) => Object.hasOwn(messages, key));
+        const data = JSON.stringify(packed ? localeKeys.map((key) => messages[key]) : messages);
+        return `const ${name} = lazyBundledLocale(() => (${data}));`;
+      }
       const outerDestructure = exportEntries.map(([exported]) => exported).join(', ');
       const innerReturnFields = exportEntries
         .map(([exported, local]) => (exported === local ? exported : `${exported}: ${local}`))
@@ -739,7 +789,20 @@ export function buildBundle(panelDir = PANEL_DIR) {
     })
     .join('\n\n');
 
-  const jsBundle = `(() => {\n'use strict';\n\n${innerModules}\n})();\n`;
+  // All locales stay available offline; only the selected dictionary is materialized.
+  const locales = `const bundledLocaleKeys = ${JSON.stringify(localeKeys)};
+function lazyBundledLocale(load) {
+let dictionary;
+return () => {
+if (dictionary) return dictionary;
+const data = load();
+dictionary = Object.freeze(Array.isArray(data)
+  ? Object.fromEntries(bundledLocaleKeys.map((key, i) => [key, data[i]]))
+  : data);
+return dictionary;
+};
+}`;
+  const jsBundle = `(() => {\n'use strict';\n${locales}\n${innerModules}\n})();\n`;
   new Script(jsBundle, { filename: 'app.js' });
 
   const ver = Date.now();
@@ -758,7 +821,7 @@ export function buildBundle(panelDir = PANEL_DIR) {
   }
 
   console.log(
-    `Built styles.css (${cssBundle.length} bytes) and app.js (${jsBundle.length} bytes) [v=${ver}]`
+    `Built styles.css (${Buffer.byteLength(cssBundle)} bytes) and app.js (${Buffer.byteLength(jsBundle)} bytes) [v=${ver}]`
   );
 }
 
