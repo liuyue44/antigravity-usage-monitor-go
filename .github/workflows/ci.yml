@@ -15,8 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  go-test:
+    name: Go Backend Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-backend/go.mod
+          cache-dependency-path: go-backend/go.sum
+
+      - name: Run Go unit tests
+        working-directory: go-backend
+        run: go test -p 4 -count=1 -v ./...
+
+      - name: Verify CGO_ENABLED=0 build
+        working-directory: go-backend
+        run: CGO_ENABLED=0 go build -p 4 -trimpath -ldflags="-s -w" -o /tmp/usage-monitor ./cmd/usage-monitor
+
   test:
-    name: Test (${{ matrix.os }})
+    name: Panel & Helper Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -37,6 +59,7 @@ jobs:
         shell: bash
         env:
           ANTIGRAVITY_GEMINI_DIR: ${{ runner.temp }}/agy-test-gemini
+          ANTIGRAVITY_LS_ADDRESS: test.invalid
         run: node --test --test-concurrency=1 sidecars/panel/test/*.test.mjs
 
       - name: Verify host-i18n packs

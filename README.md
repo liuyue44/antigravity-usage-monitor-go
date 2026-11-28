@@ -2,20 +2,19 @@
 
 <img src="assets/logo.svg" alt="Antigravity Usage & Speed Monitor Logo" width="84" />
 
-# Antigravity Usage & Speed Monitor
+# Antigravity Usage & Speed Monitor (Go)
 
-Local usage, speed, context, and quota monitor for Google Antigravity 2.0, Antigravity IDE, and Antigravity CLI, with no external npm dependencies.
+Lightweight pure-Go (`CGO_ENABLED=0`) local usage, speed, context, and quota monitor for **Google Antigravity 2.0 (Desktop)**, **Antigravity IDE**, **Antigravity CLI (`agy`)**, and **Standalone Web** mode.
 
-[![Release](https://img.shields.io/github/v/release/yuhuan-dev/antigravity-usage-monitor?style=flat-square&color=2A5E76&label=release)](https://github.com/yuhuan-dev/antigravity-usage-monitor/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/yuhuan-dev/antigravity-usage-monitor/total?style=flat-square&color=0ea5e9)](https://github.com/yuhuan-dev/antigravity-usage-monitor/releases)
-[![Stars](https://img.shields.io/github/stars/yuhuan-dev/antigravity-usage-monitor?style=flat-square&color=f59e0b)](https://github.com/yuhuan-dev/antigravity-usage-monitor/stargazers)
-[![License](https://img.shields.io/github/license/yuhuan-dev/antigravity-usage-monitor?style=flat-square&color=3b82f6)](LICENSE)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10b981?style=flat-square)](#local-development)
+[![Release](https://img.shields.io/github/v/release/liuyue44/antigravity-usage-monitor-go?style=flat-square&color=2A5E76&label=release)](https://github.com/liuyue44/antigravity-usage-monitor-go/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/liuyue44/antigravity-usage-monitor-go/total?style=flat-square&color=0ea5e9)](https://github.com/liuyue44/antigravity-usage-monitor-go/releases)
+[![License](https://img.shields.io/github/license/liuyue44/antigravity-usage-monitor-go?style=flat-square&color=3b82f6)](LICENSE)
+[![Pure Go](https://img.shields.io/badge/backend-Pure%20Go%20(CGO__ENABLED%3D0)-00ADD8?style=flat-square)](#architecture--performance)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square)](#client-support)
 
 English · [简体中文](README.zh-CN.md)
 
-[Features](#features) · [Screenshots](#screenshots) · [Client Support](#client-support) · [Installation](#installation) · [Usage](#usage) · [Development](#local-development)
+[Architecture](#architecture--performance) · [Features](#features) · [Screenshots](#screenshots) · [Client Support](#client-support) · [Installation](#installation) · [Usage](#usage) · [Development](#local-development)
 
 <br />
 
@@ -23,27 +22,39 @@ English · [简体中文](README.zh-CN.md)
 
 <br />
 
-[Latest Release](https://github.com/yuhuan-dev/antigravity-usage-monitor/releases/latest) · [Download ZIP (`usage-monitor.zip`)](https://github.com/yuhuan-dev/antigravity-usage-monitor/releases/latest/download/usage-monitor.zip)
+[Latest Release (GitHub Releases)](https://github.com/liuyue44/antigravity-usage-monitor-go/releases/latest)
 
 </div>
 
 ---
 
+## Architecture & Performance
+
+This fork replaces the always-on backend with a **single statically compiled pure-Go binary** (`bin/usage-monitor` / `bin/usage-monitor.exe`) built with `CGO_ENABLED=0` and pure-Go SQLite (`modernc.org/sqlite`), while keeping full compatibility with the existing on-disk SQLite ledger, JSON caches, and prebuilt panel UI (`defineComponent` + `domPatch` with Shadow DOM isolation):
+
+- **~86% Lower Resident Memory**: ~45 MB total across Sidecar + dormant MCP (`~33 MB` active Sidecar + `~11 MB` dormant MCP) vs ~322 MB before.
+- **Near-Zero Idle CPU & Disk Churn**: ~0.19% single-core active / ~0% idle CPU, dirty-checked persistence, adaptive frontend polling (1.8 s active / 6.5–8 s idle / 25 s background), and 12 s steady-state CDP keep-alive.
+- **Unified Single Binary for Every Client**:
+  - `usage-monitor serve-sidecar`: Antigravity Desktop / Sidecar HTTP server + CDP overlay injector.
+  - `usage-monitor serve-mcp`: Zero-tool MCP keep-alive; stays dormant when Sidecar holds a fresh lease and automatically hosts CDP overlay / standalone web in-process on Antigravity IDE or headless `agy --hub`.
+  - `usage-monitor statusline`: Fast native 24-bit ANSI bottom status bar for Antigravity CLI (`agy`).
+  - `usage-monitor standalone`: Headless / SSH-tunnel local web UI server.
+- **Lossless Data Compatibility**: Reads and writes the exact same `settings.json`, `trajectory_store.sqlite`, `account_quota_history.json`, `quota_reservation_state.json`, `cli-status-snapshot.json`, and `window-bridge-lease.json` under `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/`.
+
+---
+
 ## Features
 
-- **Live Metrics & Customizable Layout**: Tracks output speed (`tok/s`), time-to-first-token (`TTFT`), session average speed, step/session USD cost, cache hit rate, tightest remaining quota, and session tokens. You can choose and reorder the overview metric cards (4 shown by default out of 9 options) and section blocks.
+- **Live Metrics & Customizable Layout**: Tracks output speed (`tok/s`), time-to-first-token (`TTFT`), session average speed, step/session USD cost, cache hit rate, tightest remaining quota, and session tokens. Choose and reorder overview metric cards and section blocks.
 - **10-Category Context Breakdown**: Shows the token breakdown of the latest request across assistant replies, tool results, user messages, subagent notifications, checkpoints, system prompts, system tools, MCP tools, skills, and user rules, with a switcher between the main agent and spawned subagents.
-- **Quota Pool Tracking, Lease Reservation & Burn-Rate Reference**: Reads 5-hour and weekly quotas, reset timers, and cycle consumption across `Gemini`, `Gemini 4 Argon`, `Gemini 4 Carbon`, and `Claude & GPT` pools (plus Ultra `5x / 20x` tier badges), renders an in-flight lease reservation segment with an account-isolated per-model burn-rate & equivalent full-pool cost popover (`?`), and preserves cached quota data with a stale notice when upstream is temporarily unavailable.
-- **Account Sign-in and Switching on Windows**: Choose Sign in with Google under Preferences → Account. Browser authorization automatically adds the account and loads its quota. Existing refresh tokens and OAuth JSON can also be imported. Switch and restart closes and reopens the App and newer IDE sharing its sign-in. Save your work before switching.
-- **Main Agent, Subagents, Swarm & SSH Isolation**: Merges main agent, subagent, and Native Swarm worker steps in chronological order (or filters by individual agent), renders optional turn rails, expands running tasks inline, and isolates per-window caches and quotas across multiple SSH Remote windows (`endpointId`).
-- **Call Details, Timing Tooltips & Anomaly Chips**: Includes **By Step** and **By Model** tabs (with multi-model LOESS throughput/TTFT fit charts), clickable column sorting, hover TTFT/duration stage breakdowns, accent-highlighted compaction rows with diagnostic tooltips, and an optional live search & 9-category anomaly/compaction/low-cache/slow-TTFT filter toolbar. Supports 2–14 configurable columns and custom token DSL strings such as `context:in:cache`.
-- **Historical Usage, Project Attribution & Heatmap**: Summarizes tokens, uncached input vs. cache-read savings, thinking/output split, smooth hourly/daily trend curves (switching automatically to a GitHub-style daily calendar heatmap over `>90` days), **Model / Project (Workspace) / Session** rankings, client attribution (`Desktop App` / `IDE` / `CLI`), and monthly bar charts with pointer-following breakdown popovers across `Today`, `1d`, `7d`, `14d`, `30d`, `All`, or custom date/time ranges.
-- **Native `.xlsx` / Markdown Exports & Settings Backup**: Exports multi-sheet localized Excel (`.xlsx`) workbooks and Markdown summaries for both Usage Statistics and Call Details directly to `~/Downloads` with an in-app reveal toast, plus portable JSON preference backup/import.
-- **Cross-Client Session Migration**: Built-in opt-in session migrator (`Preferences → Other`) moves or clones conversations across `Antigravity CLI` ↔ `Desktop App / IDE` and `Legacy IDE (.db)` with isolated UUID rewriting to prevent cross-client mirror collisions or double billing.
-- **Multi-Client Capsules & CLI `statusLine` Modes**: Integrates as a titlebar or composer capsule (with ring quota gauges and main-agent context lock) and auxiliary sidebar in Antigravity 2.0, a titlebar/composer capsule in Antigravity IDE, a single-line 24-bit ANSI `statusLine` in Antigravity CLI (`--style pill|bar|compact`, `--preset compact|balanced|full`, `--json`), and a standalone local web UI.
-- **No `app.asar` Modification & Desktop 2.33.0+ Auto-Provisioning**: Titlebar/composer injection and context hooks run in memory over local CDP (`DevToolsActivePort`). Automatically provisions Desktop `2.33.0+` user shortcuts/launchers (with one-click out-of-job host relaunch) and `~/.antigravity-ide/argv.json` without touching installation binaries or `app.asar`.
-- **Per-Model Context Windows (Main & Subagent/Swarm)**: Sets context window limits per model series or follows host defaults, with independent toggles for the main agent (CDP request hook), spawned subagents / Swarm workers (local loopback CloudCode proxy), and CLI (`AGY_CLI_AUTO_COMPACT_OVERRIDE`).
-- **Appearance, Offline Storage & Cloud Updates**: Supports `zh-CN` / `en-US` / host language, borderless Modern UI, `sm / md / lg / xl` font scaling, 6 theme accents plus host matching, offline reading from CLI SQLite + WAL, `annotations/*.pbtxt`, `transcript.jsonl`, and `.deep_stats_cache.json`, GitHub [`pricing-catalog.json`](pricing-catalog.json) sync, and in-panel release updates (`manual` / `auto` / `off`).
+- **Quota Pool Tracking & History**: Reads 5-hour and weekly quotas, reset timers, and cycle consumption across `Gemini`, `Gemini 4 Argon`, `Gemini 4 Carbon`, and `Claude & GPT` pools (plus Ultra `5x / 20x` tier badges), persisting flat-merged history curves cleanly.
+- **Main Agent, Subagents & Swarm Aggregation**: Merges main agent, subagent, and Native Swarm worker steps in chronological order (or filters by individual agent), renders optional turn rails, and expands running tasks inline.
+- **Call Details, Timing Tooltips & Anomaly Chips**: Includes **By Step** and **By Model** tabs (with multi-model LOESS throughput/TTFT fit charts), clickable column sorting, hover TTFT/duration breakdowns, compaction rows with diagnostic tooltips, and live search & anomaly filter chips.
+- **Historical Usage, Project Attribution & Heatmap**: Summarizes tokens, uncached input vs. cache-read savings, thinking/output split, hourly/daily trend curves (switching automatically to a daily calendar heatmap over `>90` days), **Model / Project (Workspace) / Session** rankings, and client attribution (`Desktop App` / `IDE` / `CLI`).
+- **Native Exports & Settings Backup**: Exports multi-sheet localized Excel (`.xlsx`) workbooks and Markdown summaries directly to `~/Downloads` with an in-app reveal toast, plus portable JSON preference backup/import.
+- **Multi-Client Capsules & CLI `statusLine` Modes**: Integrates as a titlebar or composer capsule and right auxiliary sidebar in Antigravity 2.0, a titlebar/composer capsule in Antigravity IDE, a single-line 24-bit ANSI `statusLine` in Antigravity CLI (`--style pill|bar|compact`, `--preset compact|balanced|full`, `--json`), and a standalone local web UI.
+- **No `app.asar` Modification**: Titlebar/composer injection runs in memory over local CDP (`DevToolsActivePort`) without touching installation binaries or `app.asar`.
+- **Appearance, Offline Storage & Cloud Catalog Sync**: Supports `zh-CN` / `en-US` / host language, borderless Modern UI, `sm / md / lg / xl` font scaling, 6 theme accents plus host matching, offline reading from SQLite + WAL, `annotations/*.pbtxt`, and `transcript.jsonl`, and GitHub [`pricing-catalog.json`](pricing-catalog.json) sync.
 
 ---
 
@@ -81,7 +92,7 @@ English · [简体中文](README.zh-CN.md)
       <br />
       <b>Live Overview</b>
       <br />
-      <sub>TPS, TTFT, 10-category context bar, quota pools with lease reservation, and live Swarm/subagent tasks</sub>
+      <sub>TPS, TTFT, 10-category context bar, quota pools, and live Swarm/subagent tasks</sub>
     </td>
     <td align="center" width="33.3%">
       <img src="assets/analytics.png" alt="Usage Statistics" />
@@ -104,73 +115,88 @@ English · [简体中文](README.zh-CN.md)
 
 ## Client Support
 
-| Client | Status Capsule / Bar | Panel UI | Offline SQLite &amp; Logs | Per-Model Context Limit | Modifies `app.asar` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Antigravity 2.0 (Desktop)** | Titlebar / Composer | Popover + Right Sidebar | Yes | CDP Hook + Local CloudCode Proxy | No |
-| **Antigravity IDE** | Titlebar / Composer | Capsule Popover | Yes | CDP Hook + Local CloudCode Proxy | No |
-| **Antigravity CLI (`agy`)** | Native ANSI `statusLine` | Standalone Web (`--port`) | Yes (`node:sqlite` + `.pbtxt`) | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | No |
-| **SSH Remote / Headless Linux** | Per-Endpoint Capsule / ANSI `statusLine` | SSH Overlay / `--token` Web | Yes | Per-Endpoint Hook / Env | No |
+| Client | Binary Subcommand | Status Capsule / Bar | Panel UI | Offline SQLite &amp; Logs | Modifies `app.asar` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Antigravity 2.0 (Desktop)** | `serve-sidecar` + dormant `serve-mcp` | Titlebar / Composer | Popover + Right Sidebar | Yes (pure-Go SQLite + `.pbtxt`) | No |
+| **Antigravity IDE** | `serve-mcp` (in-process CDP bridge) | Titlebar / Composer | Capsule Popover | Yes | No |
+| **Antigravity CLI (`agy`)** | `statusline` + `serve-mcp` / `standalone` | Native ANSI `statusLine` | Standalone Web (`--port`) | Yes | No |
+| **Headless Linux / SSH** | `standalone` / `statusline` | ANSI `statusLine` | `--token` Web / `ssh -L` | Yes | No |
 
 > [!NOTE]
-> On **Antigravity Desktop 2.33.0+** and **Antigravity IDE**, enabling the plugin automatically provisions user launch shortcuts / `~/.antigravity-ide/argv.json` with `"remote-debugging-port": "0"` via a zero-tool MCP keep-alive entry (`0` context tokens). On Desktop `2.33.0+` you can click **One-Click Relaunch** directly inside the panel banner; on IDE, restart once after first activation so the titlebar capsule can attach.
+> Always-on monitoring requires **zero background runtime dependencies**. Optional low-frequency management buttons in Preferences (account switching, session migration/cleanup, host UI i18n, plugin self-update) are invoked on demand only when clicked and exit immediately after finishing.
 
 ---
 
 ## Installation
 
-Keep the folder name as `usage-monitor`. **No `npm install` is needed.**
+Keep the plugin folder name as `usage-monitor` under `~/.gemini/config/plugins/`.
 
-### Option 1: Release ZIP
+### Option 1: GitHub Releases (Recommended — Prebuilt Binaries)
 
-Download [`usage-monitor.zip`](https://github.com/yuhuan-dev/antigravity-usage-monitor/releases/latest/download/usage-monitor.zip) and extract it into `~/.gemini/config/plugins/` so the directory path is `~/.gemini/config/plugins/usage-monitor`.
+Download the archive matching your OS & CPU architecture from [GitHub Releases](https://github.com/liuyue44/antigravity-usage-monitor-go/releases/latest):
+
+- **Windows (`x86_64`)**: `usage-monitor-windows-amd64.zip`
+- **macOS (`Apple Silicon`)**: `usage-monitor-darwin-arm64.zip`
+- **macOS (`Intel`)**: `usage-monitor-darwin-amd64.zip`
+- **Linux (`x86_64`)**: `usage-monitor-linux-amd64.zip`
+- **Linux (`arm64`)**: `usage-monitor-linux-arm64.zip`
+
+Extract the archive into `~/.gemini/config/plugins/` so the directory path is `~/.gemini/config/plugins/usage-monitor`.
 
 <details>
-<summary>Windows PowerShell command for ZIP installation</summary>
+<summary>Windows PowerShell one-liner</summary>
 
 ```powershell
 $pluginsDir = "$env:USERPROFILE\.gemini\config\plugins"
 New-Item -ItemType Directory -Path $pluginsDir -Force | Out-Null
-Invoke-WebRequest -Uri "https://github.com/yuhuan-dev/antigravity-usage-monitor/releases/latest/download/usage-monitor.zip" -OutFile "$env:TEMP\usage-monitor.zip"
+Invoke-WebRequest -Uri "https://github.com/liuyue44/antigravity-usage-monitor-go/releases/latest/download/usage-monitor-windows-amd64.zip" -OutFile "$env:TEMP\usage-monitor.zip"
 Expand-Archive -Path "$env:TEMP\usage-monitor.zip" -DestinationPath $pluginsDir -Force
 ```
 
 </details>
 
-### Option 2: Git Clone
-
-```powershell
-# Windows (PowerShell)
-git clone --filter=blob:none --single-branch https://github.com/yuhuan-dev/antigravity-usage-monitor.git "$env:USERPROFILE\.gemini\config\plugins\usage-monitor"
-```
+<details>
+<summary>macOS / Linux shell one-liner</summary>
 
 ```bash
-# macOS / Linux
-git clone --filter=blob:none --single-branch https://github.com/yuhuan-dev/antigravity-usage-monitor.git ~/.gemini/config/plugins/usage-monitor
+# Replace linux-amd64 with darwin-arm64 / darwin-amd64 / linux-arm64 as needed
+mkdir -p ~/.gemini/config/plugins
+curl -fL "https://github.com/liuyue44/antigravity-usage-monitor-go/releases/latest/download/usage-monitor-linux-amd64.zip" -o /tmp/usage-monitor.zip
+unzip -o /tmp/usage-monitor.zip -d ~/.gemini/config/plugins
+chmod +x ~/.gemini/config/plugins/usage-monitor/bin/usage-monitor
 ```
 
-Or ask Antigravity directly:
+</details>
 
-```text
-Clone https://github.com/yuhuan-dev/antigravity-usage-monitor with --filter=blob:none --single-branch to ~/.gemini/config/plugins/usage-monitor and enable the plugin
+### Option 2: Build from Source (Go 1.24+)
+
+```bash
+git clone https://github.com/liuyue44/antigravity-usage-monitor-go.git ~/.gemini/config/plugins/usage-monitor
+cd ~/.gemini/config/plugins/usage-monitor/go-backend
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../bin/usage-monitor ./cmd/usage-monitor
 ```
+
+*(On Windows, output to `../bin/usage-monitor.exe`. On macOS/Linux when building from source, remove the `.exe` suffix in `mcp_config.json` and `sidecars/panel/sidecar.json` — GitHub Releases ZIP archives are already pre-configured per platform.)*
 
 ---
 
 ## Usage
 
-1. Open **Customizations → Installed** in the left sidebar and enable `usage-monitor`.
+1. Open **Customizations → Installed** in Antigravity and enable `usage-monitor` (if upgrading from an older installation, toggle off and back on once or restart Antigravity).
 2. **Antigravity 2.0 (Desktop)**:
-   - Mounts a capsule in the top-right titlebar (**hover** for summary, **click** for the 4-tab popover, **right-click** to refresh), alongside the right auxiliary sidebar pane.
+   - Mounts a capsule in the top-right titlebar or composer (**hover** for summary, **click** for the 4-tab popover, **right-click** to refresh), alongside the right auxiliary sidebar pane.
 3. **Antigravity IDE**:
-   - **Restart Antigravity IDE once** after enabling for the first time. Keep **Mount Mode** on **Dual-mount** and click the top-bar capsule to open the panel.
-4. **Antigravity CLI (`agy`)**:
-   - When `~/.gemini/antigravity-cli` exists, `statusLine` in `settings.json` is configured automatically (existing third-party `statusLine.command` entries are left untouched) to render a single-line ANSI bar (`● 1 active   38.1 t/s | 0.85s | ◎ 17%`).
-   - Toggle via `/statusline` in `agy` or **Preferences → Structure → Mount & Capsule Bar**.
+   - Restart Antigravity IDE once after enabling so `remote-debugging-port` is active; the `serve-mcp` entry automatically hosts the CDP bridge in-process when no Sidecar is running.
+4. **Antigravity CLI (`agy`) `statusLine`**:
+   - Point `statusLine.command` in `~/.gemini/antigravity-cli/settings.json` to the Go binary:
+     - Windows: `C:/Users/<you>/.gemini/config/plugins/usage-monitor/bin/usage-monitor.exe statusline`
+     - macOS / Linux: `~/.gemini/config/plugins/usage-monitor/bin/usage-monitor statusline`
+   - Supports `--slots`, `--preset compact|balanced|full`, `--style pill|bar|compact`, `--multi`/`--no-multi`, `--anomaly`/`--no-anomaly`, `--lang`, `--no-color`, and `--json`.
 5. **Standalone Web Server (Headless / Remote)**:
 
 ```bash
 # 1. Start on the host (listens on 127.0.0.1:8787 by default)
-node ~/.gemini/config/plugins/usage-monitor/sidecars/panel/standalone.mjs --port 8787
+~/.gemini/config/plugins/usage-monitor/bin/usage-monitor standalone --port 8787
 
 # 2. Forward the port locally and open http://localhost:8787
 ssh -L 8787:127.0.0.1:8787 user@your-server
@@ -179,10 +205,10 @@ ssh -L 8787:127.0.0.1:8787 user@your-server
 <details>
 <summary>Standalone CLI flags, background auto-start, and non-loopback token auth</summary>
 
-- **Auto-start with `agy`**: Set `USAGE_MONITOR_STANDALONE_PORT=8787` or `"standalonePort": 8787` in `~/.gemini/antigravity-cli/sidecar_data/usage-monitor/panel/data/settings.json` to start the web UI together with the MCP sidecar supervisor.
-- **Non-loopback auth**: Binding to `0.0.0.0` or a LAN address requires `--token <secret>` (or `USAGE_MONITOR_STANDALONE_TOKEN`); starting on a non-loopback address without a token is rejected.
+- **Auto-start with `agy`**: Set `USAGE_MONITOR_STANDALONE_PORT=8787` or `"standalonePort": 8787` in `settings.json` to host the standalone web UI automatically inside `serve-sidecar` / `serve-mcp`.
+- **Non-loopback auth**: Binding to `0.0.0.0` or a LAN IP requires `--token <secret>` (or `USAGE_MONITOR_STANDALONE_TOKEN`).
 - **Overrides**: Supports `--data-dir`, `--app-data-dir`, `--gemini-dir`, `--ls-addr`, and `--csrf-token`.
-- **Offline fallback**: When `agy` is not running, the backend reads `~/.gemini/antigravity-cli` (`conversation_summaries.db`, `conversations/*.db`, `annotations/*.pbtxt`, and `transcript.jsonl`) and switches to live RPC once `agy` starts.
+- **Offline fallback**: When `agy` is not running, the Go backend reads `conversation_summaries.db`, `conversations/*.db`, `annotations/*.pbtxt`, and `transcript.jsonl` directly and switches to live RPC once `agy` starts.
 
 </details>
 
@@ -191,34 +217,11 @@ ssh -L 8787:127.0.0.1:8787 user@your-server
 ## Configuration & Calculation Notes
 
 <details>
-<summary>UI options: mount mode, capsule slots, token formats, model IDs, and context limits</summary>
+<summary>UI options, model resolution, cost estimation, and data directory</summary>
 
-- **Mount Mode & Width**: Switch between **Dual-mount (Top Bar + Sidebar)**, **Composer**, and **Sidebar only**. Popover width defaults to **Auto Fit** (expands within window bounds for wide tables) or a fixed width (`440–1080 px`).
-- **Capsule Slots**: Choose 1–5 metric slots and reorder them (default: Output Speed, TTFT, Context Usage), plus an optional toggle for the active-session indicator.
-- **Call Details Table & Token Format**: Toggle agent badges, turn rail (off by default), and speed color grading (off by default). Choose `Ctx / Think / Reply`, `In / Out / Cache` (with per-item USD tooltips), or custom format strings like `context:new:cache` or `in:out:cache`.
-- **Model Name Format**: Choose **Compact short alias** (`argon-4-high`), **Full raw ID**, or **Trimmed raw ID** (strips `gemini-` / `claude-` / `gpt-` prefixes while keeping `·compact` suffixes intact).
-- **Per-Model Context Limits**: Configure limits per model across thinking levels or follow host defaults under **Preferences → Other → Model Context Settings**. App/IDE applies saved rules at startup; CLI sets `AGY_CLI_AUTO_COMPACT_OVERRIDE`.
-
-</details>
-
-<details>
-<summary>Model identification, compaction inference, and cost estimation rules</summary>
-
-- **Model Resolution**: Read from each step's raw usage payload or matching generator metadata; explicit models are never overwritten. When an automatic compaction step omits the model field, it is inferred from adjacent steps in the same conversation (checking prior steps first, then following steps, preferring the same provider) for display and estimation, or shown as unknown compaction if none exist.
-- **Cost Calculation**: If a model or price entry cannot be resolved, step cost is shown as pending while tokens still count toward totals; session totals sum all resolved steps. USD numbers are estimated from public per-million-token API pricing in [`pricing-catalog.json`](pricing-catalog.json) for reference only and do **not** reflect subscription quota consumption.
-- **Cache & Speed Averages**: Upgrading re-checks cached entries against raw trajectory data while preserving token counts and valid timings. Compaction steps display request TPS in step tables but are excluded from session speed and TTFT averages.
-
-</details>
-
-<details>
-<summary>Updating and data directory</summary>
-
-- **In-Panel Update**: When a new GitHub release is available, a version badge appears next to the capsule and in the panel header. Update mode (`Manual` / `Auto` / `Off`) and price catalog sync can be configured under **Preferences → Other**.
-- **Manual Git Update**:
-  - Windows: `git -C "$env:USERPROFILE\.gemini\config\plugins\usage-monitor" pull --ff-only`
-  - macOS / Linux: `git -C ~/.gemini/config/plugins/usage-monitor pull --ff-only`
-  - Toggle the plugin off and back on in **Customizations → Installed**.
-- **Data Persistence**: Settings and parsed caches live in `~/.gemini/antigravity/sidecar_data/usage-monitor/` (or `sidecars/panel/.data/` in standalone mode), so updates keep existing history intact.
+- **Mount Mode & Capsule Slots**: Switch between **Dual-mount**, **Composer**, and **Sidebar only**, and pick 1–5 capsule metric slots under **Preferences → Structure**.
+- **Model Resolution & Cost Estimation**: Read from each step's raw usage payload or matching generator metadata. USD estimates are computed from public per-million-token pricing in [`pricing-catalog.json`](pricing-catalog.json) for reference only and do not reflect subscription quota deduction.
+- **Data Persistence**: Settings and SQLite ledger live in `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/` (or `sidecars/panel/.data/` in isolated mode), so upgrades preserve all history.
 
 </details>
 
@@ -226,30 +229,25 @@ ssh -L 8787:127.0.0.1:8787 user@your-server
 
 ## Local Development
 
-All backend and frontend modules use pure Node.js ESM and a lightweight custom reactive component & incremental DOM patch engine (`defineComponent` + `domPatch`, with Shadow DOM isolation for host overlays) and **no external npm dependencies** (Node.js 22.5+ is recommended for built-in `node:sqlite`).
+The runtime backend lives in [`go-backend/`](go-backend/) (pure Go, `CGO_ENABLED=0`, using `modernc.org/sqlite`, `github.com/gorilla/websocket`, and `golang.org/x/sys`). The prebuilt panel frontend (`sidecars/panel/app.js` & `styles.css`) uses a lightweight custom reactive component & incremental DOM patch engine (`defineComponent` + `domPatch`, Shadow DOM isolated for host overlays).
 
 ```bash
-cd sidecars/panel
+cd go-backend
 
-# Rebuild app.js and styles.css after modifying src/
-npm run build
+# Run Go unit tests
+go test -p 4 -count=1 ./...
 
-# Run unit and integration tests
-npm test
+# Build for current OS/Arch
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../bin/usage-monitor ./cmd/usage-monitor
+
+# Cross-compile for Windows amd64 from Linux/macOS
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/usage-monitor.exe ./cmd/usage-monitor
 ```
 
-## Contributing & License
+Architecture decisions and domain terminology are documented in [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/).
 
-Issues and pull requests are welcome. If you modify files under `sidecars/panel/src/`, please rebuild via `npm run build` and make sure `npm test` passes.
+## Upstream & License
+
+Forked from [yuhuan-dev/antigravity-usage-monitor](https://github.com/yuhuan-dev/antigravity-usage-monitor) and rewritten to a pure-Go backend for minimal memory and CPU footprint.
 
 Licensed under the [GNU General Public License v3.0](LICENSE).
-
-## Star History
-
-<a href="https://www.star-history.com/#yuhuan-dev/antigravity-usage-monitor&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=yuhuan-dev/antigravity-usage-monitor&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=yuhuan-dev/antigravity-usage-monitor&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=yuhuan-dev/antigravity-usage-monitor&type=Date" />
-  </picture>
-</a>

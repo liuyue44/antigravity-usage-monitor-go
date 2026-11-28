@@ -1,0 +1,165 @@
+name: Release Go Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.5.6-go.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Go Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-backend/go.mod
+          cache-dependency-path: go-backend/go.sum
+
+      - name: Run Go tests
+        working-directory: go-backend
+        run: go test -p 4 -count=1 -v ./...
+
+  release:
+    name: Build & Publish GitHub Release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-backend/go.mod
+          cache-dependency-path: go-backend/go.sum
+
+      - name: Build multi-platform archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          targets=(
+            "windows amd64 .exe"
+            "darwin arm64 "
+            "darwin amd64 "
+            "linux amd64 "
+            "linux arm64 "
+          )
+
+          for entry in "${targets[@]}"; do
+            read -r goos goarch ext <<< "$entry"
+            echo "=== Building ${goos}/${goarch} ==="
+
+            stage="$(mktemp -d)"
+            root="${stage}/usage-monitor"
+            mkdir -p "${root}/bin" "${root}/assets" "${root}/sidecars/panel"
+
+            (
+              cd go-backend
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+                go build -p 4 -trimpath -ldflags="-s -w" \
+                -o "${root}/bin/usage-monitor${ext}" ./cmd/usage-monitor
+            )
+            if [ -z "${ext}" ]; then
+              chmod +x "${root}/bin/usage-monitor"
+            fi
+
+            cp plugin.json pricing-catalog.json LICENSE "${root}/"
+            cp assets/logo.svg "${root}/assets/"
+            if [ -d host-i18n/dist ]; then
+              mkdir -p "${root}/host-i18n"
+              cp -r host-i18n/dist "${root}/host-i18n/"
+            fi
+
+            # Panel UI assets and optional one-shot fallback helpers
+            cp sidecars/panel/index.html sidecars/panel/app.js sidecars/panel/styles.css \
+               sidecars/panel/trajectory-metrics.mjs sidecars/panel/cli-statusline.mjs \
+               "${root}/sidecars/panel/"
+            cp -r sidecars/panel/backend sidecars/panel/shared "${root}/sidecars/panel/"
+
+            # Platform-specific manifests pointing to bin/usage-monitor(.exe)
+            printf '%s\n' \
+              '{' \
+              '  "mcpServers": {' \
+              '    "host": {' \
+              "      \"command\": \"bin/usage-monitor${ext}\"," \
+              '      "args": [' \
+              '        "serve-mcp"' \
+              '      ],' \
+              '      "env": {' \
+              '        "USAGE_MONITOR_PLUGIN_DATA": "${PLUGIN_DATA}"' \
+              '      }' \
+              '    }' \
+              '  }' \
+              '}' > "${root}/mcp_config.json"
+
+            printf '%s\n' \
+              '{' \
+              "  \"command\": \"../../bin/usage-monitor${ext}\"," \
+              '  "args": ["serve-sidecar"],' \
+              '  "restart_policy": "always",' \
+              '  "display_name": "Usage Monitor",' \
+              '  "description": "Monitor live generation speed, TTFT, context window usage, quota pools, and historical consumption.",' \
+              '  "has_web_ui": true,' \
+              '  "ui_config": {' \
+              '    "display_name": "Usage Monitor",' \
+              '    "views": [' \
+              '      {' \
+              '        "path": "/",' \
+              '        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",' \
+              '        "title": "Usage Monitor"' \
+              '      }' \
+              '    ]' \
+              '  }' \
+              '}' > "${root}/sidecars/panel/sidecar.json"
+
+            archive="${PWD}/dist/usage-monitor-${goos}-${goarch}.zip"
+            (cd "${stage}" && zip -r -9 -q "${archive}" usage-monitor)
+            cp "${root}/bin/usage-monitor${ext}" "${PWD}/dist/usage-monitor-${goos}-${goarch}${ext}"
+            rm -rf "${stage}"
+          done
+
+          (cd dist && sha256sum usage-monitor-* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${MANUAL_TAG}"
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          cat > "${NOTES_FILE}" <<'EOF'
+          ## Antigravity Usage & Speed Monitor (Go Single-Binary Edition)
+
+          Pure-Go (`CGO_ENABLED=0`) backend for **Antigravity Desktop**, **Antigravity IDE**, **Antigravity CLI (`agy`)**, and **Standalone Web** mode.
+
+          ### Highlights
+          - **Single native executable** (`serve-sidecar`, `serve-mcp`, `standalone`, `statusline`) replacing always-on Node/Electron sidecar processes (~45 MB total RAM vs ~322 MB baseline, near-zero idle CPU & disk writes).
+          - **Lossless compatibility** with existing `settings.json`, `trajectory_store.sqlite`, `account_quota_history.json`, and `quota_reservation_state.json`.
+          - **Zero-tool MCP keep-alive**: stays dormant (~10 MB) when Sidecar is active and automatically takes over CDP overlay injection on Antigravity IDE / headless `agy --hub`.
+
+          ### Installation
+          Download the ZIP matching your OS/architecture and extract it into `~/.gemini/config/plugins/` so the folder path is `~/.gemini/config/plugins/usage-monitor`, then enable `usage-monitor` in **Customizations → Installed**.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --title "${TAG}" --notes-file "${NOTES_FILE}"
+          fi
