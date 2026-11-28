@@ -1081,7 +1081,7 @@ export function executeQuotaReservationLogAction() {
 
 export async function executeHostI18nGetAction(opts = {}) {
   const result = await handleHostI18nGetRequest({
-    bridgeStatus: getDefaultWindowBridgeStatus(),
+    bridgeStatus: opts?.bridgeStatus || getDefaultWindowBridgeStatus(),
     ...(opts?.hostI18nManager ? { manager: opts.hostI18nManager } : {}),
   });
   return {
@@ -1094,7 +1094,7 @@ export async function executeHostI18nGetAction(opts = {}) {
 
 export async function executeHostI18nPostAction(data = {}, opts = {}) {
   const out = await handleHostI18nPostAction(isPlainObject(data) ? data : {}, {
-    bridgeStatus: getDefaultWindowBridgeStatus(),
+    bridgeStatus: opts?.bridgeStatus || getDefaultWindowBridgeStatus(),
     onChanged: typeof opts?.onHostI18nChanged === 'function' ? opts.onHostI18nChanged : notifyHostI18nChanged,
     collectFromTargets:
       typeof opts?.collectHostI18nUntranslated === 'function'

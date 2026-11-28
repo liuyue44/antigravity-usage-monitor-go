@@ -40,6 +40,7 @@ var copies=map[string]languageCopy{
 	"ko-KR":{"Ctx","생성중...","대기","평균 ","합 ","캐시 ","잔여","잔여 --%","주","실행","서브"},
 	"de-DE":{"Ctx","Gen...","Leerlauf","Ø ","Σ ","Cache ","5h","Kontingent --","W","aktiv","Sub"},
 	"fr-FR":{"Ctx","Gén...","Inactif","moy. ","tot. ","cache ","5h","Quota --","S","actif","sous"},
+	"vi-VN":{"Ctx","Đang chạy...","Chờ","TB ","tổng ","cache ","5g","Quota --","T","chạy","sub"},
 }
 
 var ansi=regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -205,7 +206,7 @@ func anomalyTag(a obj,o options) string {
 		zh:=map[string]string{"rate_limit":"限流","timeout":"超时","disconnect":"断连","capacity":"503","upstream":"500","model_output":"纠偏","safety":"过滤","auth_or_model":"受限","mixed":"异常"}
 		label=jsonx.First(zh[k],"报错")
 	}
-	if (k=="capacity" || k=="upstream") && n>1 {if o.language=="en-US"{label+="x"}else{label+="×"}}
+	if (k=="capacity" || k=="upstream") && n>1 {if o.language=="en-US" || o.language=="vi-VN" {label+="x"}else{label+="×"}}
 	if (k!="capacity" && k!="upstream") || n>1 {label+=strconv.Itoa(n)}
 	color:=warn;if a["severity"]=="danger" || k=="rate_limit" || k=="auth_or_model" {color=danger}
 	return tint("! "+label,bold+color,o.color)

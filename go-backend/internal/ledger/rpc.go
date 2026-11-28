@@ -119,10 +119,13 @@ func FromRPC(id string,r jsonx.Object,rejected *[]StepSlot) (Summary,[]Step) {
 			if len(out)>0 {last:=&out[len(out)-1];last.Anomaly=mergeAnomalies(last.Anomaly,pendingAnomaly)}
 			pendingAnomaly=nil
 			turn++; first=true
+			c.TaskSteps,c.ActivityTool,c.ActivityStarted=nil,"",jsonx.Millis(meta["createdAt"])
 			prompt=clip(jsonx.First(u["query"],u["userResponse"]),8000)
 			media=len(jsonx.Arr(u["images"]))>0
 			if c.Title=="" {c.Title=clip(prompt,240)}
 		}
+		if plan:=rpcTaskProgress(s);plan!=nil {c.TaskSteps=plan}
+		if tool:=jsonx.Str(jsonx.Obj(meta["toolCall"])["name"]);tool!="" {c.ActivityTool=clip(tool,120)}
 		g:=gens[idx]
 		if info["stepIndex"]!=nil && gens[int(jsonx.Int(info["stepIndex"]))]!=nil {g=gens[int(jsonx.Int(info["stepIndex"]))]}
 		step,ok:=NormalizeRPCStep(s,g,idx)

@@ -3,6 +3,7 @@ package ledger
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -26,6 +27,12 @@ type Local struct {
 	mu sync.Mutex
 	at time.Time
 	summaries map[string]Summary
+	scans map[string]summaryScan
+}
+
+type summaryScan struct {
+	signature string
+	rows map[string]Summary
 }
 
 func SafeID(s string) bool {
@@ -48,8 +55,9 @@ func (l *Local) Index(ctx context.Context) map[string]Summary {
 	l.mu.Lock(); defer l.mu.Unlock()
 	if time.Since(l.at)<8*time.Second {return maps.Clone(l.summaries)}
 	all:=make(map[string]Summary)
+	if l.scans==nil {l.scans=make(map[string]summaryScan,len(l.Roots))}
 	for _, root:=range l.Roots {
-		for _, c := range readSummaries(ctx,root) {
+		for _, c := range l.scanSummaries(ctx,root) {
 			id:=strings.ToLower(c.ID)
 			previous,found:=all[id]
 			if !found || c.Modified>=previous.Modified {all[id]=c}
@@ -71,7 +79,7 @@ func (l *Local) Index(ctx context.Context) map[string]Summary {
 				if !conversationUUID.MatchString(id) {continue}
 				c.ID=id
 				if c.Source=="" {c.Source=Source(root)}
-				c.Modified=max(c.Modified,st.ModTime().UnixMilli())
+				if c.Modified==0 {c.Modified=st.ModTime().UnixMilli()}
 				if c.Title=="" {c.Title=annotationTitle(root,id)}
 				all[key]=c
 				continue
@@ -79,15 +87,18 @@ func (l *Local) Index(ctx context.Context) map[string]Summary {
 			wal,_:=os.Stat(file+"-wal")
 			m:=st.ModTime().UnixMilli()
 			if wal!=nil && wal.Size()>32 {m=max(m,wal.ModTime().UnixMilli())}
-			if c.File!="" && m<=fileModified(c.File) {continue}
-			c.ID,c.File=id,file
+			if c.File!="" && m<=c.FileModified {continue}
+			c.ID,c.File,c.FileModified=id,file,m
 			if c.Source=="" {c.Source=Source(root)}
-			c.Modified=max(m,c.Modified)
+			if c.Modified==0 {c.Modified=m}
 			c.Signature=signature(file,st,wal)
 			all[key]=c
 		}
-		dir=filepath.Join(root,"brain")
-		entries,_=os.ReadDir(dir)
+	}
+	for _,root:=range l.Roots {
+		if ctx.Err()!=nil {break}
+		dir:=filepath.Join(root,"brain")
+		entries,_:=os.ReadDir(dir)
 		for _,e:=range entries {
 			if !e.IsDir() || !SafeID(e.Name()) {continue}
 			key:=strings.ToLower(e.Name())
@@ -97,20 +108,13 @@ func (l *Local) Index(ctx context.Context) map[string]Summary {
 			if st==nil {continue}
 			c.ID,c.Transcript=e.Name(),file
 			if c.Source=="" {c.Source=Source(root)}
-			c.Modified=max(c.Modified,st.ModTime().UnixMilli())
+			if c.Modified==0 {c.Modified=st.ModTime().UnixMilli()}
 			if c.File=="" {c.Signature=signature(file,st,nil)}
 			all[key]=c
 		}
 	}
 	if ctx.Err()==nil {l.summaries,l.at=all,time.Now()}
 	return maps.Clone(all)
-}
-
-func fileModified(file string) int64 {
-	st,err:=os.Stat(file); if err!=nil {return 0}
-	m:=st.ModTime().UnixMilli()
-	if wal,err:=os.Stat(file+"-wal"); err==nil && wal.Size()>32 {m=max(m,wal.ModTime().UnixMilli())}
-	return m
 }
 
 func signature(path string,st,wal os.FileInfo) string {
@@ -160,26 +164,39 @@ func runStatus(raw string) string {
 	return raw
 }
 
-func readSummaries(ctx context.Context,root string) map[string]Summary {
-	out:=make(map[string]Summary)
+func (l *Local) scanSummaries(ctx context.Context,root string) map[string]Summary {
 	file:=filepath.Join(root,"conversation_summaries.db")
-	if _,err:=os.Stat(file); err!=nil {return out}
-	db,err:=openReadOnly(file); if err!=nil {return out}; defer db.Close()
+	st,err:=os.Stat(file)
+	if errors.Is(err,os.ErrNotExist) {delete(l.scans,root);return nil}
+	previous:=l.scans[root]
+	if err!=nil {return previous.rows}
+	wal,_:=os.Stat(file+"-wal")
+	sig:=signature(file,st,wal)
+	if sig==previous.signature {return previous.rows}
+	rows,err:=readSummaries(ctx,root,file)
+	if err!=nil {return previous.rows}
+	l.scans[root]=summaryScan{sig,rows}
+	return rows
+}
+
+func readSummaries(ctx context.Context,root,file string) (map[string]Summary,error) {
+	out:=make(map[string]Summary)
+	db,err:=openReadOnly(file); if err!=nil {return nil,err}; defer db.Close()
 	keys:=[]string{"conversation_id","title","preview","status","source","parent_conversation_id","agent_name","not_fully_idle","killed","step_count","last_modified_time","workspace_uris","raw_summary"}
 	available:=make(map[string]bool)
 	info,err:=db.QueryContext(ctx,"PRAGMA table_info(conversation_summaries)")
-	if err!=nil {return out}
+	if err!=nil {return nil,err}
 	for info.Next() {
 		var cid,notnull,pk int; var name,typ string; var def any
 		if info.Scan(&cid,&name,&typ,&notnull,&def,&pk)==nil {available[name]=true}
 	}
-	info.Close()
-	if !available[keys[0]] {return out}
+	err=info.Err();info.Close()
+	if err!=nil || !available[keys[0]] {return out,err}
 	for i,k:=range keys {
 		if !available[k] {keys[i]="NULL"} else if k!="raw_summary" {keys[i]="CAST("+k+" AS TEXT)"}
 	}
 	rows,err:=db.QueryContext(ctx,"SELECT "+strings.Join(keys,",")+" FROM conversation_summaries")
-	if err!=nil {return out}
+	if err!=nil {return nil,err}
 	sides:=make(map[string]string)
 	for rows.Next() {
 		var vals [12][]byte; var raw []byte
@@ -197,7 +214,8 @@ func readSummaries(ctx context.Context,root string) map[string]Summary {
 		summaryProto(raw,&c,func(child string){sides[strings.ToLower(child)]=id})
 		out[id]=c
 	}
-	rows.Close()
+	err=rows.Err();rows.Close()
+	if err!=nil {return nil,err}
 	rows,err=db.QueryContext(ctx,"SELECT conversation_id,parent_id FROM conversation_parents")
 	if err==nil {
 		for rows.Next() {
@@ -207,12 +225,13 @@ func readSummaries(ctx context.Context,root string) map[string]Summary {
 				if c,ok:=out[k]; ok && c.ParentID=="" {c.ParentID=p;out[k]=c}
 			}
 		}
-		rows.Close()
+		err=rows.Err();rows.Close()
+		if err!=nil {return nil,err}
 	}
 	for child,parent:=range sides {
 		if c,ok:=out[child]; ok {c.ParentID,c.AgentKind=parent,"side_question";out[child]=c}
 	}
-	return out
+	return out,nil
 }
 
 func readID(dbPath string) string {return strings.TrimSuffix(filepath.Base(dbPath),filepath.Ext(dbPath))}
@@ -241,6 +260,7 @@ func readConversation(ctx context.Context,c Summary,tail int,rejected *[]StepSlo
 				if f.num==6 && f.kind==2 && !strings.EqualFold(string(f.b),c.ID) {c.ForkID=string(f.b)}
 			})
 		}
+		if c.NotIdle && c.Status!="CASCADE_RUN_STATUS_RUNNING" {readBackgroundTask(ctx,db,&c)}
 	}
 	limit:=tail
 	if limit<=0 || limit>maxTrajectorySteps {limit=maxTrajectorySteps}
@@ -288,8 +308,12 @@ func readConversation(ctx context.Context,c Summary,tail int,rejected *[]StepSlo
 			if len(steps)>0 {last:=&steps[len(steps)-1];last.Anomaly=mergeAnomalies(last.Anomaly,pendingAnomaly)}
 			pendingAnomaly=nil
 			turn++;turnPrompt=prompt;turnStart=true;turnMedia=jsonx.Bool(s.Detail["turnHasMedia"])
+			c.TaskSteps=nil
+			if !c.BackgroundTaskOnly {c.ActivityStarted,c.ActivityTool=s.Created,""}
 			if c.Title=="" {c.Title=clip(prompt,240)}
 		}
+		if plan:=jsonx.Obj(s.Detail["taskSteps"]);plan!=nil {c.TaskSteps=plan;delete(s.Detail,"taskSteps")}
+		if tool:=jsonx.Str(s.Detail["toolName"]);tool!="" && !c.BackgroundTaskOnly {c.ActivityTool=tool}
 		if status==9 {c.Status="waiting"}
 		if status==2 || status==8 {c.NotIdle=true}
 		if status==3 && (typ==15 || typ==23) {c.NotIdle=false; if c.Status=="waiting" {c.Status=""}}
@@ -344,7 +368,43 @@ func readConversation(ctx context.Context,c Summary,tail int,rejected *[]StepSlo
 		if latest.Detail["contextBreakdown"]==nil {latest.Detail["contextBreakdown"]=latestContext["contextBreakdown"]}
 	}
 	if c.Count==0 && tail==0 {c.Count=len(steps)}
+	if c.BackgroundTaskOnly {c.NotIdle,c.Status=true,"CASCADE_RUN_STATUS_RUNNING"}
 	return c,steps,rows.Err()
+}
+
+func readBackgroundTask(ctx context.Context,db *sql.DB,c *Summary) {
+	rows,err:=db.QueryContext(ctx,`SELECT metadata, task_details FROM steps
+		WHERE status IN (1,2,8,9,11) AND length(task_details)>0 ORDER BY idx DESC`)
+	if err!=nil {return} // Older trajectory schemas have no task_details column.
+	defer rows.Close()
+	for rows.Next() {
+		var meta,data []byte
+		if rows.Scan(&meta,&data)!=nil {return}
+		var args []byte
+		var tool,origin string
+		_ = wire(meta,func(f wireField){
+			if f.num==4 && f.kind==2 {tool,args=decodeToolCall(f.b)}
+			if f.num==20 && f.kind==2 {
+				_ = wire(f.b,func(x wireField){if x.num==4 && x.kind==2 {origin=string(x.b)}})
+			}
+		})
+		if origin!="" && !strings.EqualFold(origin,c.ID) {continue}
+		if m:=jsonx.Obj(parseTaskArgs(string(args)));m["IsDaemon"]==true || m["isDaemon"]==true {continue}
+		var title,description,id string
+		var started int64
+		_ = wire(data,func(f wireField){
+			if f.kind!=2 {return}
+			switch f.num {
+			case 1:id=string(f.b)
+			case 4:description=clip(string(f.b),160)
+			case 7:title=clip(string(f.b),120)
+			case 8:started=timestamp(f.b)
+			}
+		})
+		if id=="" && title=="" && description=="" && started==0 {continue}
+		c.BackgroundTaskOnly,c.ActivityTool,c.ActivityDetail,c.ActivityStarted=true,tool,jsonx.First(title,description),started
+		return
+	}
 }
 
 func readTranscript(ctx context.Context,c Summary,tail int) (Summary,[]Step,error) {
@@ -364,8 +424,10 @@ func readTranscript(ctx context.Context,c Summary,tail int) (Summary,[]Step,erro
 		if strings.Contains(typ,"USER_INPUT") || typ=="USER" {
 			prompt=clip(jsonx.First(v["content"],v["query"],jsonx.Obj(v["userInput"])["query"]),8000)
 			turn++;turnStart=true
+			c.TaskSteps,c.ActivityTool,c.ActivityStarted=nil,"",jsonx.Millis(jsonx.First(v["created_at"],v["createdAt"],jsonx.Obj(v["metadata"])["createdAt"]))
 			if c.Title=="" {c.Title=clip(prompt,240)}
 		}
+		if plan:=rpcTaskProgress(v);plan!=nil {c.TaskSteps=plan}
 		if v["input_tokens"]==nil && v["cache_read_tokens"]==nil && v["output_tokens"]==nil {
 			if jsonx.Obj(v["metadata"])!=nil {if s,ok:=NormalizeRPCStep(v,nil,row);ok {appendRing(&steps,&at,n,s)}}
 			continue

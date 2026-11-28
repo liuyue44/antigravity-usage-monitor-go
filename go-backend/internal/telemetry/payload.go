@@ -29,9 +29,14 @@ func agentKind(c ledger.Summary,main bool) string {
 func activity(c ledger.Summary) obj {
 	phase:="idle"
 	if c.Running() {phase="generating"}
+	if c.BackgroundTaskOnly {phase="tool"}
 	if c.Status=="waiting" {phase="waiting"}
-	return obj{"phase":phase,"toolName":"","actionKey":"","waitingApproval":phase=="waiting","detailKey":"",
-		"label":"","detail":"","stepProgress":"","startedAtMs":c.Modified,"signature":c.ID+":"+phase}
+	started:=c.ActivityStarted
+	if started==0 {started=c.Modified}
+	out:=obj{"phase":phase,"toolName":c.ActivityTool,"actionKey":"","waitingApproval":phase=="waiting","detailKey":"",
+		"label":"","detail":c.ActivityDetail,"stepProgress":"","startedAtMs":started,"signature":c.ID+":"+phase+":"+c.ActivityTool+":"+c.ActivityDetail}
+	if c.TaskSteps!=nil {out["taskSteps"]=cloneObject(c.TaskSteps)}
+	return out
 }
 
 func agentIdentity(c ledger.Summary,ordinal int,main bool) obj {
@@ -50,7 +55,7 @@ func agentIdentity(c ledger.Summary,ordinal int,main bool) obj {
 	return obj{"agentId":id,"cascadeId":c.ID,"isMain":main,"agentKind":kind,"agentOrdinal":n,"customRole":c.AgentName,
 		"index":ordinal,"shortLabel":label,"badgeText":badge,"role":c.AgentName,"typeName":kind,
 		"isRunning":c.Running()||c.Status=="waiting","status":jsonx.First(c.Status,"CASCADE_RUN_STATUS_IDLE"),
-		"liveActivity":a,"lastModifiedMs":c.Modified}
+		"liveActivity":a,"lastModifiedMs":c.Modified,"isBackgroundTaskOnly":c.BackgroundTaskOnly}
 }
 
 // The panel shows at most 180 UTF-16 code units, including the ellipsis.
@@ -227,6 +232,7 @@ func conversationCards(index map[string]ledger.Summary,roots map[string]string,a
 		if !isRunning {continue}
 		row:=maps.Clone(card)
 		row["isCurrentSelected"],row["isMainRunning"],row["mainActivity"],row["runningSwarmCount"],row["subagents"]=id==active,c.Running(),activity(c),nRunSwarm,subs
+		row["isBackgroundTaskOnly"]=c.BackgroundTaskOnly
 		running=append(running,row)
 	}
 	return cards,running
@@ -336,7 +342,7 @@ func (b *Builder) contextModels(active obj) []obj {
 	return out
 }
 
-func (b *Builder) quotaPayload(q quotaState,m model,cfg settings.Values,usage obj,now time.Time) obj {
+func (b *Builder) quotaPayload(q quotaState,m model,cfg settings.Values,usage obj,index map[string]ledger.Summary,now time.Time) obj {
 	pools:=make([]*quotaPool,0,len(q.pools))
 	for _,p:=range q.pools {pools=append(pools,p)}
 	slices.SortFunc(pools,func(a,b *quotaPool)int{
@@ -351,12 +357,13 @@ func (b *Builder) quotaPayload(q quotaState,m model,cfg settings.Values,usage ob
 	for i,v:=range pools {values[i]=v.value();if v==p {active=values[i]}}
 	fetchedAt:=int64(0)
 	if !b.live.quotaAt.IsZero() {fetchedAt=b.live.quotaAt.UnixMilli()}
-	if fetchedAt>0 && fetchedAt!=b.lastHistory && b.live.quotaError=="" {
+	if b.endpointID=="" && fetchedAt>0 && fetchedAt!=b.lastHistory && b.live.quotaError=="" {
 		recordQuotaHistory(b.Paths.File(historyFile),b.live.account,pools,fetchedAt)
 		b.lastHistory=fetchedAt
 	}
-	if cfg["experimentalQuotaReservation"]!=false && len(values)>0 {
-		refreshReservation(b.Paths,b.live.account,pools,values,now.UnixMilli(),usage!=nil && fetchedAt>0 && b.live.quotaError=="")
+	helper:=b.observeQuota(values,index,jsonx.Str(active["poolKey"]),cfg,usage!=nil,now)
+	if b.endpointID=="" && cfg["experimentalQuotaReservation"]!=false && len(values)>0 {
+		refreshReservation(b.Paths,b.live.account,pools,values,now.UnixMilli(),!helper && usage!=nil && fetchedAt>0 && b.live.quotaError=="")
 	}
 	week:=obj{"isOfficial":false,"poolFamily":"","title":"本周用量","calls":0,"tokens":0,
 		"costUsd":0,"unpricedCalls":0,"usedPct":nil,"remainingPct":nil,"remainingIntPct":nil,"resetTime":nil}
@@ -366,6 +373,7 @@ func (b *Builder) quotaPayload(q quotaState,m model,cfg settings.Values,usage ob
 		week["usedPct"],week["remainingPct"],week["remainingIntPct"],week["resetTime"]=active["weeklyUsedPct"],active["weeklyRemainingPct"],active["weeklyRemainingIntPct"],active["weeklyResetTime"]
 	} else {
 		weekUsage:=jsonx.Obj(jsonx.Obj(jsonx.Obj(usage["presets"])["week"])["account"])
+		if weekUsage==nil && b.poolUseAccount==strings.ToLower(b.live.account) {weekUsage=b.poolWeek}
 		for _,key:=range []string{"calls","costUsd","unpricedCalls"} {if weekUsage[key]!=nil {week[key]=weekUsage[key]}}
 		week["tokens"]=jsonx.Int(weekUsage["totalTokens"])
 		value,limit:=jsonx.Num(week["tokens"]),jsonx.Num(cfg["weeklyTokenBudget"])

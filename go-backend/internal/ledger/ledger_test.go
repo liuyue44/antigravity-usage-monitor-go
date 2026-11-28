@@ -63,7 +63,7 @@ func TestRepairOldGoSourceRetainsHistory(t *testing.T) {
 	c.Signature = StepSourceVersion + "current-source"
 	current := []Step{initial[0], {Index: 9, Created: 5000, Output: 80}}
 	rejected := []StepSlot{{4, 2000}, {5, 3000}}
-	if err := l.PutSource(ctx, c, current, rejected, false); err != nil {
+	if _, err := l.PutSource(ctx, &c, current, rejected, false); err != nil {
 		t.Fatal(err)
 	}
 	var order []int

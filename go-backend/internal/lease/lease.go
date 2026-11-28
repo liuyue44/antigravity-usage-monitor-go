@@ -32,6 +32,7 @@ type State struct {
 	SyncState string `json:"syncState"`
 	AliveCount int `json:"aliveCount"`
 	Targets int `json:"targets"`
+	HostI18nAppliedCount int `json:"hostI18nAppliedCount"`
 	HostTheme jsonx.Object `json:"hostTheme"`
 	Updated int64 `json:"updatedAtMs"`
 	Peers map[string]Peer `json:"peers"`
@@ -92,7 +93,8 @@ func (o Owner) Claim(desired State, now time.Time) (bool,error) {
 	}
 	if cur.PID==pid && cur.Role==o.Role && cur.BundleVersion==o.Version &&
 		cur.BridgePort==desired.BridgePort && cur.BridgeToken==desired.BridgeToken &&
-		cur.SyncState==desired.SyncState && cur.AliveCount==desired.AliveCount && cur.Targets==desired.Targets && young(cur.Updated,ts,TTL/2) {
+		cur.SyncState==desired.SyncState && cur.AliveCount==desired.AliveCount && cur.Targets==desired.Targets &&
+		cur.HostI18nAppliedCount==desired.HostI18nAppliedCount && young(cur.Updated,ts,TTL/2) {
 		return true,nil
 	}
 	peers:=map[string]Peer{self:{o.Role,o.Version,ts}}

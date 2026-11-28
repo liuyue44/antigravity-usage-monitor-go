@@ -30,6 +30,7 @@ type Service struct {
 	Files export.Files
 	Assets Assets
 	Changed func()
+	RemoteTelemetry func(context.Context,string,telemetry.Options) (jsonx.Object,error)
 	manager sync.Mutex
 	reclaimedColdHeap atomic.Bool
 }
@@ -80,6 +81,14 @@ func readData(w http.ResponseWriter,r *http.Request) (jsonx.Object,error) {
 
 func (s *Service) dispatch(w http.ResponseWriter,r *http.Request,v jsonx.Object) {
 	path,method,ctx:=r.URL.Path,r.Method,r.Context()
+	if id:=jsonx.Str(v["endpointId"]);id!="" && id!="local" && path=="/api/telemetry" && s.RemoteTelemetry!=nil {
+		out,err:=s.RemoteTelemetry(ctx,id,telemetry.Parse(v))
+		if err!=nil {apiError(w,502,err.Error());return}
+		if out==nil {
+			jsonResponse(w,404,jsonx.Object{"ok":false,"error":"Endpoint unavailable","endpointId":id,"retryable":true})
+		} else {jsonResponse(w,200,out)}
+		return
+	}
 	if nodefallback.Required(path,v) {
 		s.manager.Lock()
 		res,err:=nodefallback.Call(ctx,s.Paths,path,method,v)
@@ -96,8 +105,13 @@ func (s *Service) dispatch(w http.ResponseWriter,r *http.Request,v jsonx.Object)
 		return
 	}
 	if id:=jsonx.Str(v["endpointId"]);id!="" && id!="local" {
-		jsonResponse(w,404,jsonx.Object{"ok":false,"error":"Endpoint unavailable","endpointId":id,"retryable":true})
-		return
+		// Settings and catalogs are shared; remote history lives in a separate ledger.
+		switch path {
+		case "/api/settings","/api/settings/reset","/api/cloud-sync","/api/fx-sync":
+		default:
+			jsonResponse(w,404,jsonx.Object{"ok":false,"error":"Endpoint unavailable","endpointId":id,"retryable":true})
+			return
+		}
 	}
 	var status int=200
 	var out any

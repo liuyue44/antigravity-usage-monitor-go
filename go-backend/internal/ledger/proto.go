@@ -279,7 +279,9 @@ func decodeStepMeta(b []byte,s *Step) (stepMeta,error) {
 		case 1: m.created=timestampNS(f.b)
 		case 4:
 			s.Flags|=ToolCalls
-			_ = wire(f.b,func(x wireField){ if x.num==2 && x.kind==2 { s.Detail["toolName"]=clip(string(x.b),120) } })
+			name,args:=decodeToolCall(f.b)
+			if name!="" {s.Detail["toolName"]=clip(name,120)}
+			if steps:=toolActivity(name,args);steps!=nil {s.Detail["taskSteps"]=steps}
 		case 6: s.Detail["viewableAtMs"]=timestamp(f.b)
 		case 7: m.finished=timestampNS(f.b)
 		case 8: m.completed=timestampNS(f.b)
@@ -330,7 +332,12 @@ func decodeStepPayload(b []byte,s *Step,full bool) (prompt string, subagents []s
 			_ = wire(f.b,func(x wireField){
 				switch {
 				case x.kind==2 && (x.num==1 || x.num==8) && len(bytes.TrimSpace(x.b))>0: s.Flags|=Visible
-				case x.kind==2 && x.num==7: s.Flags|=ToolCalls
+				case x.kind==2 && x.num==7:
+					s.Flags|=ToolCalls
+					if full {
+						name,args:=decodeToolCall(x.b)
+						if steps:=toolActivity(name,args);steps!=nil {s.Detail["taskSteps"]=steps}
+					}
 				case x.kind==2 && x.num==11: s.Detail["thinkingDurationSec"]=duration(x.b)
 				}
 			})

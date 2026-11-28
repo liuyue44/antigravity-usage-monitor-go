@@ -132,6 +132,7 @@ func (p *quotaPool) value() obj {
 		"models":p.models,"cycle5h":quotaCycles(p.useHours),"cycleWeekly":quotaCycles(p.useWeekly),
 		"reservedPct":0,"reservedLeaseCount":0,"reservedExpiresAtMs":nil,
 		"weeklyReservedPct":0,"weeklyReservedLeaseCount":0,"weeklyReservedExpiresAtMs":nil,
+		"externalUsedPct":0,"safetyReviewUsedPct":0,"weeklyExternalUsedPct":0,"weeklySafetyReviewUsedPct":0,
 		"rateEstimate":nil}
 	for _,x:=range []struct{window *quotaWindow; prefix string}{{p.hours,""},{p.weekly,"weekly"}} {
 		key:=func(k string)string{if x.prefix==""{return k};return x.prefix+strings.ToUpper(k[:1])+k[1:]}
@@ -307,8 +308,16 @@ func refreshReservation(p paths.Paths, scope string, pools []*quotaPool, payload
 				}
 			}
 			n,leases,expiry:=visibleReservation(st,used,now)
+			external,safety:=0.0,0.0
+			if oldReset==reset {
+				external=min(max(0,used-n),max(0,jsonx.Num(st["externalUsedPct"])))
+				safety=min(max(0,used-n-external),max(0,jsonx.Num(st["safetyReviewUsedPct"])))
+			}
 			if x.prefix=="" {data["reservedPct"],data["reservedLeaseCount"],data["reservedExpiresAtMs"]=n,leases,expiry} else {
 				data["weeklyReservedPct"],data["weeklyReservedLeaseCount"],data["weeklyReservedExpiresAtMs"]=n,leases,expiry
+			}
+			if x.prefix=="" {data["externalUsedPct"],data["safetyReviewUsedPct"]=external,safety} else {
+				data["weeklyExternalUsedPct"],data["weeklySafetyReviewUsedPct"]=external,safety
 			}
 			rate:=jsonx.Num(st["ratePctPerUsd"]);var eqUSD,eqTokens any
 			if rate>0 {

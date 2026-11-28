@@ -147,7 +147,7 @@ async function bootstrapApp(mountTarget = document.getElementById('app-root')) {
     // ignore observer setup errors in constrained environments
   }
 
-  const stopPolling = startAsyncTelemetryLoop(2000);
+  const stopPolling = startAsyncTelemetryLoop();
   return {
     appInstance,
     stopPolling: () => {

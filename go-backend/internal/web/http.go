@@ -65,6 +65,7 @@ func browserBridgeOrigin(raw string) bool {
 	u,err:=url.Parse(raw)
 	if err!=nil || u.User!=nil || u.Path!="" || u.RawQuery!="" || u.Fragment!="" {return false}
 	if u.Scheme=="vscode-file" && u.Host=="vscode-app" {return true}
+	if u.Scheme=="vscode-webview" && u.Host!="" {return true}
 	return (u.Scheme=="http" || u.Scheme=="https") && u.Port()!="" && Loopback(u.Hostname())
 }
 
@@ -102,6 +103,11 @@ func (s *Service) Handler(mode Mode,token string) http.Handler {
 			}
 			if r.Method==http.MethodOptions {w.WriteHeader(204);return}
 			if !SecureEqual(r.Header.Get("X-Usage-Monitor-Token"),token) {apiError(w,401,"unauthorized");return}
+			if path=="/api/bridge-route-ping" && r.Method==post {
+				if s.Changed!=nil {s.Changed()}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 		if mode==Sidecar {
 			if path!="/preload.js" && r.Method!=get && token!="" {
@@ -208,7 +214,7 @@ func (s *Service) standaloneAuth(w http.ResponseWriter,r *http.Request,token,coo
 		if r.ParseForm()==nil && SecureEqual(r.PostForm.Get("token"),token) {
 			setCookie();http.Redirect(w,r,"/",http.StatusSeeOther);return false
 		}
-		login(w,true);return false
+		login(w,s.language(r),true);return false
 	}
 	auth:=r.Header.Get("Authorization")
 	if SecureEqual(r.Header.Get("X-Usage-Monitor-Token"),token) ||
@@ -225,18 +231,23 @@ func (s *Service) standaloneAuth(w http.ResponseWriter,r *http.Request,token,coo
 		}
 		return true
 	}
-	if page && r.Method==get {login(w,false);return false}
+	if page && r.Method==get {login(w,s.language(r),false);return false}
 	apiError(w,401,"Unauthorized: valid access token required")
 	return false
 }
 
-func login(w http.ResponseWriter,bad bool) {
+func login(w http.ResponseWriter,locale string,bad bool) {
 	w.Header().Set("Content-Type","text/html; charset=utf-8")
 	w.WriteHeader(401)
-	msg:="";if bad {msg="<p>Invalid access token.</p>"}
-	_,_ = io.WriteString(w,`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Usage Monitor</title><style>:root{color-scheme:light dark;font:16px system-ui}main{max-width:28rem;margin:15vh auto}input,button{font:inherit;padding:.5rem}</style>
-<main><h1>Usage Monitor</h1>`+msg+`<form action="/api/standalone-auth" method="post"><label>Access token<br><input type="password" required name="token" autocomplete="current-password"></label> <button>Sign in</button></form></main></html>`)
+	lang,title,label,submit,problem:="en","Usage Monitor","Access token","Sign in","Invalid access token."
+	if locale=="vi-VN" {
+		lang,title,label,submit,problem="vi-VN","Giám sát Dung lượng &amp; Tốc độ","Mã truy cập","Xác minh &amp; Mở trình giám sát",
+			"Mã truy cập không hợp lệ. Vui lòng kiểm tra và nhập lại."
+	}
+	msg:="";if bad {msg="<p>"+problem+"</p>"}
+	_,_ = io.WriteString(w,`<!doctype html><html lang="`+lang+`"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>`+title+`</title><style>:root{color-scheme:light dark;font:16px system-ui}main{max-width:28rem;margin:15vh auto}input,button{font:inherit;padding:.5rem}</style>
+<main><h1>`+title+`</h1>`+msg+`<form action="/api/standalone-auth" method="post"><label>`+label+`<br><input type="password" required name="token" autocomplete="current-password"></label> <button>`+submit+`</button></form></main></html>`)
 }
 
 type Server struct { *http.Server; Addr net.Addr }

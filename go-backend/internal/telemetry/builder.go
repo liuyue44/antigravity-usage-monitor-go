@@ -3,9 +3,6 @@ package telemetry
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -52,6 +49,7 @@ type Builder struct {
 	Paths paths.Paths
 	Settings *settings.Store
 	LS *ls.Client
+	endpointID, endpointLabel string
 	mu sync.Mutex
 	local ledger.Local
 	store *ledger.Store
@@ -68,18 +66,38 @@ type Builder struct {
 	lastHistory int64
 	accountError string
 	cloudError,fxError string
-	poolUse map[string][2]totals
+	poolUse poolUsage
 	poolUseAccount string
+	poolUseWindows [32]byte
+	poolWeek obj
+	usageCache recentCache[usageKey,usageSnapshot]
+	familyCache recentCache[familyKey,familySnapshot]
+	sessionCache recentCache[usageKey,sessionSnapshot]
+	observedSources map[string]sourceObservation
+	quotaHelper quotaHelper
+}
+
+type sourceObservation struct {
+	stamp, account string
+	seq int64
+	covered bool
 }
 
 func New(p paths.Paths,s *settings.Store,c *ls.Client) *Builder {
 	return &Builder{Paths:p,Settings:s,LS:c,local:ledger.Local{Roots:p.Products}}
 }
 
+func NewRemote(p paths.Paths,s *settings.Store,c *ls.Client,id,label string) *Builder {
+	return &Builder{Paths:p,Settings:s,LS:c,endpointID:id,endpointLabel:label}
+}
+
 func (b *Builder) Close() error {
 	b.mu.Lock();defer b.mu.Unlock()
+	if b.quotaHelper.cancel!=nil {b.quotaHelper.cancel()}
 	if b.store==nil {return nil}
 	err:=b.store.Close();b.store=nil
+	b.ledgerIndex=nil
+	b.resetCaches()
 	return err
 }
 
@@ -92,13 +110,15 @@ func (b *Builder) Invalidate() {
 	b.ledgerIndex,b.catalog=nil,nil
 	b.bundleAt=time.Time{}
 	b.lastHistory=0
-	b.poolUse=nil
+	b.poolUse,b.poolWeek=nil,nil
+	b.observedSources=nil
+	b.resetCaches()
 }
 
 func (b *Builder) SyncResult(source string,err error) {
 	b.mu.Lock();defer b.mu.Unlock()
 	var message string;if err!=nil {message=err.Error()}
-	if source=="cloud" {b.cloudError=message;b.catalog=nil} else {b.fxError=message}
+	if source=="cloud" {b.cloudError=message;b.catalog=nil;b.resetCaches()} else {b.fxError=message}
 }
 
 func (b *Builder) pricing() *settings.Catalog {
@@ -153,6 +173,10 @@ func rpcSummary(id string,v obj) ledger.Summary {
 	m:=jsonx.Obj(v["trajectoryMetadata"])
 	w:=jsonx.Arr(v["workspaceUris"])
 	workspace:=jsonx.Str(v["workspaceUri"]);if workspace=="" && len(w)>0 {workspace=jsonx.Str(w[0])}
+	if w:=jsonx.Arr(v["workspaces"]);workspace=="" && len(w)>0 {
+		first:=jsonx.Obj(w[0])
+		workspace=jsonx.First(first["workspaceFolderAbsoluteUri"],first["gitRootAbsoluteUri"])
+	}
 	return ledger.Summary{ID:id,Title:jsonx.First(ann["title"],v["title"],v["summary"]),Source:"standalone",Status:jsonx.Str(v["status"]),
 		ParentID:jsonx.First(m["parentConversationId"],v["parentConversationId"]),RootID:jsonx.First(m["rootConversationId"],v["rootConversationId"]),
 		Created:jsonx.Millis(v["createdTime"]),Modified:jsonx.Millis(v["lastModifiedTime"]),Count:int(jsonx.Int(v["stepCount"])),
@@ -182,7 +206,9 @@ func mergeSummary(current, old ledger.Summary) ledger.Summary {
 func (b *Builder) ledgerSummaries(ctx context.Context) (map[string]ledger.Summary,int64,error) {
 	if b.store==nil {
 		var err error
-		b.store,err=ledger.Open(ctx,b.Paths.File("trajectory_store.sqlite"))
+		file:="trajectory_store.sqlite"
+		if b.endpointID!="" {file="trajectory_store_"+b.endpointID+".sqlite"}
+		b.store,err=ledger.Open(ctx,b.Paths.File(file))
 		if err!=nil {return nil,0,err}
 	}
 	seq:=b.store.Revision(ctx)
@@ -191,23 +217,40 @@ func (b *Builder) ledgerSummaries(ctx context.Context) (map[string]ledger.Summar
 		b.ledgerIndex=make(map[string]ledger.Summary,len(s))
 		for _,c:=range s {b.ledgerIndex[strings.ToLower(c.ID)]=c}
 		b.indexRevision=seq
+		b.resetCaches()
 	}
-	return maps.Clone(b.ledgerIndex),seq,nil
+	return b.ledgerIndex,seq,nil
 }
 
 func combineIndex(disk,db map[string]ledger.Summary,remote obj) map[string]ledger.Summary {
 	index:=make(map[string]ledger.Summary,len(disk)+len(db))
 	for id,c:=range db {
 		// A persisted "running" state does not imply a running host after restart.
-		c.NotIdle,c.Status=false,""
+		c.NotIdle,c.Status,c.BackgroundTaskOnly=false,"",false
 		index[id]=c
 	}
-	for id,s:=range disk {index[id]=mergeSummary(s,index[id])}
+	for id,s:=range disk {
+		old:=db[id]
+		if s.Running() {
+			s.TaskSteps,s.ActivityStarted,s.ActivityTool,s.ActivityDetail=old.TaskSteps,old.ActivityStarted,old.ActivityTool,old.ActivityDetail
+			s.BackgroundTaskOnly=old.BackgroundTaskOnly && s.Status!="CASCADE_RUN_STATUS_RUNNING"
+		}
+		index[id]=mergeSummary(s,index[id])
+	}
 	for id,v:=range remote {
 		if !ledger.SafeID(id) {continue}; key:=strings.ToLower(id)
 		old:=index[key];c:=rpcSummary(id,jsonx.Obj(v))
-		if old.File!="" || old.Transcript!="" {c.File,c.Transcript,c.Signature,c.Source=old.File,old.Transcript,old.Signature,old.Source}
-		if c.Modified>=old.Modified || c.Running() || old.ID=="" {index[key]=mergeSummary(c,old)}
+		if old.File!="" || old.Transcript!="" {
+			c.File,c.Transcript,c.Signature,c.Source,c.FileModified=old.File,old.Transcript,old.Signature,old.Source,old.FileModified
+		}
+		if c.Modified>=old.Modified || c.Running() || old.ID=="" {
+			if c.Running() || old.BackgroundTaskOnly {
+				c.TaskSteps,c.ActivityStarted,c.ActivityTool,c.ActivityDetail=old.TaskSteps,old.ActivityStarted,old.ActivityTool,old.ActivityDetail
+				c.BackgroundTaskOnly=old.BackgroundTaskOnly && c.Status!="CASCADE_RUN_STATUS_RUNNING"
+				c.NotIdle=c.NotIdle || c.BackgroundTaskOnly
+			}
+			index[key]=mergeSummary(c,old)
+		}
 	}
 	return index
 }
@@ -253,6 +296,20 @@ func (b *Builder) rebuildStatus() obj {
 	return obj{"active":n>0,"completed":b.rebuildTotal-n,"total":b.rebuildTotal,"remaining":n,"updatedAtMs":b.rebuildTime}
 }
 
+func rpcSourceStamp(c ledger.Summary) string {
+	return ledger.StepSourceVersion+"summary:"+strconv.FormatInt(c.Modified,10)+":"+strconv.Itoa(c.Count)
+}
+
+func observeSource(c ledger.Summary, db ledger.Summary, owner string, covered bool) sourceObservation {
+	return sourceObservation{c.Signature+"|"+rpcSourceStamp(c),owner,db.Seq,covered}
+}
+
+func (b *Builder) rememberSource(c ledger.Summary, db ledger.Summary, owner string, covered bool) {
+	if len(b.observedSources)>=512 {clear(b.observedSources)}
+	if b.observedSources==nil {b.observedSources=make(map[string]sourceObservation)}
+	b.observedSources[strings.ToLower(c.ID)]=observeSource(c,db,owner,covered)
+}
+
 func (b *Builder) hydrate(ctx context.Context,c ledger.Summary,db ledger.Summary,owner string,force bool) (ledger.Summary,bool,[]string) {
 	if c.Archived || ctx.Err()!=nil {return c,false,nil}
 	var steps []ledger.Step
@@ -260,41 +317,73 @@ func (b *Builder) hydrate(ctx context.Context,c ledger.Summary,db ledger.Summary
 	var collect *[]ledger.StepSlot
 	if ledger.NeedsStepRepair(db.Signature) {collect=&rejected}
 	next:=c
+	readOK:=false
 	if c.File!="" || c.Transcript!="" {
 		if !force && c.Signature==db.Signature {return c,false,nil}
+		source:=c
+		source.TaskSteps,source.BackgroundTaskOnly,source.ActivityStarted,source.ActivityTool,source.ActivityDetail=nil,false,0,"",""
 		var err error
-		next,steps,err=ledger.ReadLocal(ctx,c,0,collect)
+		next,steps,err=ledger.ReadLocal(ctx,source,0,collect)
+		readOK=err==nil
 		if err!=nil {steps,rejected=nil,nil}
 	}
-	if len(steps)==0 && len(rejected)==0 && b.live.user!=nil && (c.Running() || db.ID=="" || force || collect!=nil || c.Modified>db.Modified) {
-		sig:=ledger.StepSourceVersion+"summary:"+strconv.FormatInt(c.Modified,10)+":"+strconv.Itoa(c.Count)
-		if !force && db.Signature==sig {return c,false,nil}
+	if len(steps)==0 && len(rejected)==0 && next.TaskSteps==nil && !next.BackgroundTaskOnly && b.live.user!=nil &&
+		(c.Running() || db.ID=="" || force || collect!=nil || c.Modified>db.Modified) {
+		sig:=rpcSourceStamp(c)
+		if !force && db.Signature==sig {
+			b.rememberSource(c,db,owner,false)
+			return c,false,nil
+		}
 		if out,err:=b.LS.Call(ctx,"GetCascadeTrajectory",obj{"cascadeId":c.ID});err==nil {
+			readOK=true
 			next,steps=ledger.FromRPC(c.ID,out,collect)
 			next.Signature=sig
 			next.Status,next.NotIdle=c.Status,c.NotIdle
 			next=mergeSummary(next,c)
 		}
 	}
-	if len(steps)==0 && len(rejected)==0 {return c,false,nil}
+	if len(steps)==0 && len(rejected)==0 && !(readOK && (next.TaskSteps!=nil || next.BackgroundTaskOnly || db.TaskSteps!=nil || db.BackgroundTaskOnly)) {
+		if readOK && ctx.Err()==nil {b.rememberSource(c,db,owner,false)}
+		return c,false,nil
+	}
 	next.Account=jsonx.First(c.Account,owner)
 	if db.ID!="" && owner!="" && db.Account!="" && !strings.EqualFold(db.Account,owner) {
 		for i:=range steps {
 			if steps[i].Account=="" && steps[i].Created>db.Modified {steps[i].Account=owner}
 		}
 	}
-	if err:=b.store.PutSource(ctx,next,steps,rejected,force);err!=nil {return c,false,nil}
+	dbAfter:=next
+	changed,err:=b.store.PutSource(ctx,&dbAfter,steps,rejected,force)
+	if err!=nil {return c,false,nil}
+	if !changed {
+		b.rememberSource(c,db,owner,false)
+		return c,false,nil
+	}
+	b.rememberSource(c,dbAfter,owner,false)
 	children:=[]string{}
 	for _,s:=range steps {if ids,ok:=s.Detail["subagentCascadeIds"].([]string);ok {children=append(children,ids...)}}
 	return next,true,children
 }
 
-func (b *Builder) ingest(ctx context.Context,index,db map[string]ledger.Summary,roots map[string]string,active,scope string) {
+func (b *Builder) ingest(ctx context.Context,index,db map[string]ledger.Summary,roots map[string]string,active,scope string,force bool) bool {
 	ids:=make([]string,0,len(index))
 	for k,c:=range index {
 		if c.Archived || (c.File=="" && c.Transcript=="" && b.live.user==nil) {continue}
-		if b.rebuild[k] || c.Signature!="" && c.Signature!=db[k].Signature || c.Signature=="" &&
-			(db[k].ID=="" || c.Modified>db[k].Modified || ledger.NeedsStepRepair(db[k].Signature)) {ids=append(ids,k)}
+		old,rebuilding:=db[k],b.rebuild[k]
+		if rebuilding || c.Signature!="" && c.Signature!=old.Signature || c.Signature=="" &&
+			(old.ID=="" || c.Modified>old.Modified || ledger.NeedsStepRepair(old.Signature)) {
+			if !force && !rebuilding {
+				// A coverage-only memo must stop matching when the session becomes active.
+				covered:=c.File!="" && k!=active && !c.Running() && old.ID!="" && old.Signature=="" && old.Count>0 &&
+					max(c.Modified,c.FileModified)<=old.Modified+2000
+				if seen,ok:=b.observedSources[k];ok && seen==observeSource(c,old,b.live.account,covered) {continue}
+				if covered {
+					b.rememberSource(c,old,b.live.account,true)
+					continue
+				}
+			}
+			ids=append(ids,k)
+		}
 	}
 	score:=func(id string) int {
 		if active!="" && roots[id]==active {return 4}
@@ -309,24 +398,28 @@ func (b *Builder) ingest(ctx context.Context,index,db map[string]ledger.Summary,
 	})
 	budget:=3
 	if len(b.rebuild)>0 {budget=8}
-	if scope=="capsule" || scope=="conversation" {budget=0;if len(b.rebuild)>0 {budget=2}}
+	if scope=="capsule" || scope=="conversation" {budget=2}
 	familyBudget:=24
+	wrote:=false
 	for _,id:=range ids {
 		if roots[id]!=active || familyBudget<=0 {
+			if (scope=="capsule" || scope=="conversation") && len(b.rebuild)==0 && !index[id].Running() {continue}
 			if budget<=0 {break};budget--
 		} else {familyBudget--}
 		force:=b.rebuild[id]
 		c,ok,children:=b.hydrate(ctx,index[id],db[id],b.live.account,force)
 		if force && ctx.Err()==nil {delete(b.rebuild,id);b.rebuildTime=time.Now().UnixMilli()}
 		if ok {
+			wrote=true
 			index[id]=c
 			for _,child:=range children {
 				key:=strings.ToLower(child)
 				if s:=index[key];s.ID!="" && s.ParentID=="" {s.ParentID=c.ID;index[key]=s}
 			}
 		}
-		if ctx.Err()!=nil {return}
+		if ctx.Err()!=nil {break}
 	}
+	return wrote
 }
 
 func platform() string {if runtime.GOOS=="windows" {return "win32"};return runtime.GOOS}
@@ -349,59 +442,68 @@ func (b *Builder) Snapshot(ctx context.Context,opt Options) (obj,error) {
 			if ids:=recent(index,roots,false);len(ids)>0 {active=ids[0]} else {active=""}
 		}
 	}
-	b.ingest(ctx,index,db,roots,active,opt.Scope)
-	roots=rootMap(index);if roots[active]!="" {active=roots[active]}
-	if opt.Scope!="capsule" && opt.Scope!="conversation" {
-		// History revisions also track writes by the optional Node dispatcher.
+	if b.ingest(ctx,index,db,roots,active,opt.Scope,opt.Force) {
+		roots=rootMap(index);if roots[active]!="" {active=roots[active]}
+		// Every scope must observe writes made by this poll before using its caches.
 		_,rev,err=b.ledgerSummaries(ctx);if err!=nil {return nil,err}
 	}
-	r:=newResolver(b.pricing(),b.configs())
+	configs:=b.configs()
+	r:=newResolver(b.pricing(),configs)
+	models:=modelStamp(r)
+	accountKey:=strings.ToLower(b.live.account)
 	capsule:=opt.Scope=="capsule"
 	historyOnly:=opt.Scope=="consumption" || opt.Scope=="consumption-presets"
-	family,activeModel,err:=b.activeConversation(ctx,index,roots,active,r,cfg,(!capsule || opt.Details=="display")&&!historyOnly,opt.Details=="display")
+	family,err:=b.cachedConversation(ctx,familyKey{rev:rev,active:active,account:accountKey,catalog:b.catalogSig,models:models,
+		includeSteps:(!capsule || opt.Details=="display")&&!historyOnly,display:opt.Details=="display"},index,roots,r,cfg)
 	if err!=nil {return nil,err}
-	q:=readQuotas(b.live.quota,b.configs(),r,now.UnixMilli())
+	activeModel:=family.model
+	q:=readQuotas(b.live.quota,configs,r,now.UnixMilli())
 	pool:=q.active(activeModel,opt.Pool)
-	base:=obj{"timestamp":jsonx.ISO(now),"endpoint":obj{"id":"local","isRemote":false,"label":""},"uiBundleVersion":b.bundleVersion(now)}
+	quota:=quotaStamp(q,now.UnixMilli())
+	endpoint:=obj{"id":jsonx.First(b.endpointID,"local"),"isRemote":b.endpointID!="","label":b.endpointLabel}
+	base:=obj{"timestamp":jsonx.ISO(now),"endpoint":endpoint,"uiBundleVersion":b.bundleVersion(now),"accountingRev":rev}
+	key:=usageKey{rev:rev,minute:now.Unix()/60,start:opt.Start,end:opt.End,account:accountKey,active:active,
+		rangeKey:opt.Range,catalog:b.catalogSig,models:models,quota:quota,presets:opt.Scope=="consumption-presets"}
+	if pool!=nil {key.pool=pool.key}
 	var usage consumptionResult
+	if !capsule {key.history=historyStamp(index,roots)}
 	if !capsule && opt.Scope!="conversation" {
-		usage,err=computeConsumption(ctx,b.store,index,roots,active,b.live.account,opt,q,pool,r,now,rev)
+		usage,err=b.cachedConsumption(ctx,key,index,roots,opt,q,pool,r,now)
 		if err!=nil {return nil,err}
-		b.poolUse=make(map[string][2]totals,len(q.pools));b.poolUseAccount=b.live.account
-		for k,p:=range q.pools {b.poolUse[k]=[2]totals{p.useHours,p.useWeekly}}
-	} else if b.poolUseAccount==b.live.account {
-		for k,p:=range q.pools {t:=b.poolUse[k];p.useHours,p.useWeekly=t[0],t[1]}
+	} else if b.poolUseAccount==accountKey && b.poolUseWindows==quota {
+		b.poolUse.restore(q)
 	}
 	if historyOnly {
 		base["scope"],base["usageRevision"]=opt.Scope,rev
 		if opt.Scope=="consumption-presets" {base["ranges"]=usage.ranges} else {base["consumption"],base["modelBreakdown"]=usage.value,usage.models}
 		return base,nil
 	}
-	quotas:=b.quotaPayload(q,activeModel,cfg,usage.value,now)
+	quotas:=b.quotaPayload(q,activeModel,cfg,usage.value,index,now)
 	if opt.Scope=="conversation" {
-		session,presets,err:=computeSession(ctx,b.store,index,roots,active,b.live.account,opt,q,pool,r,now)
+		session,presets,err:=b.cachedSession(ctx,key,index,roots,opt,q,pool,r,now)
 		if err!=nil {return nil,err}
-		base["scope"],base["activeCascadeId"],base["account"],base["activeConversation"]="conversation",index[active].ID,b.account(len(recent(index,roots,false))),family
+		base["scope"],base["activeCascadeId"],base["account"]="conversation",index[active].ID,b.account(len(recent(index,roots,false)))
 		base["quotas"]=obj{"activePool":quotas["activePool"],"weekly":quotas["weekly"],"weeklyCapacityEstimate":quotas["weeklyCapacityEstimate"]}
 		base["consumption"]=obj{"session":session,"sessionPresets":presets}
-		updateStepRevision(base,opt)
+		family.copyTo(base,opt)
 		return base,nil
 	}
-	cards,running:=conversationCards(index,roots,active,family)
+	cards,running:=conversationCards(index,roots,active,family.value)
 	account:=b.account(len(cards))
 	base["hostPlatform"],base["windowBridge"]=platform(),b.bridgeStatus(cfg)
 	base["hostTheme"]=settings.ReadTheme(b.Paths.File(settings.HostTheme))
 	base["cloudCodeProxy"]=obj{"state":"disabled","active":false,"ruleCount":0,"appliedModels":[]string{},"upstreamUrl":"","localUrl":"","syncedAtMs":0,"error":""}
 	base["cliStatusLine"],base["settings"]=settings.CLIConfig(b.Paths),cfg
-	base["contextWindowModels"]=b.contextModels(family)
+	base["contextWindowModels"]=b.contextModels(family.value)
 	cloud:=maps.Clone(r.catalog.Status);if b.cloudError!="" {cloud["lastSyncError"]=b.cloudError}
 	fx:=settings.FXStatus(b.Paths.File(settings.FX));if b.fxError!="" {fx["lastError"]=b.fxError}
 	base["cloudStatus"],base["fxStatus"],base["account"]=cloud,fx,account
-	base["runningConversations"],base["conversations"],base["activeConversation"]=running,cards,family
+	base["runningConversations"],base["conversations"]=running,cards
 	base["quotas"],base["cacheRebuild"]=quotas,b.rebuildStatus()
+	if safety:=b.quotaHelper.safety;safety!=nil {base["safetyMonitor"]=cloneObject(safety)}
 	if capsule {base["scope"]="capsule"} else {base["consumption"],base["modelBreakdown"]=usage.value,usage.models}
-	if opt.Conversation=="" || index[active].Running() {b.persistCLI(family,running,quotas,now)}
-	updateStepRevision(base,opt)
+	if b.endpointID=="" && (opt.Conversation=="" || index[active].Running()) {b.persistCLI(family.value,running,quotas,now)}
+	family.copyTo(base,opt)
 	return base,nil
 }
 
@@ -417,22 +519,6 @@ func (b *Builder) bridgeStatus(cfg settings.Values) obj {
 	return obj{"state":state,"enabled":enabled,"aliveCount":s.AliveCount,"targets":s.Targets,"updatedAtMs":s.Updated,
 		"argvUpdatedThisBoot":false,"argvConfigured":s.Targets>0,"launcherConfigured":false,"hasReadOnlyShortcuts":false,
 		"stalePortDetected":state=="stale-port","targetProduct":"","macWrapperExists":false,"macDesktopWrapperExists":false,
-		"macIdeWrapperExists":false,"macWrapperPaths":[]string{},"canRelaunch":true,"hostI18nAppliedCount":0}
+		"macIdeWrapperExists":false,"macWrapperPaths":[]string{},"canRelaunch":true,"hostI18nAppliedCount":s.HostI18nAppliedCount}
 }
 
-func updateStepRevision(v obj,o Options) {
-	if o.Details!="display" || !o.HasStepRevision {return}
-	a:=jsonx.Obj(v["activeConversation"])
-	if a==nil {return}
-	agents,_:=a["agents"].([]obj)
-	parts:=[]any{a["cascadeId"],jsonx.Obj(v["account"])["email"],a["recentSteps"]}
-	for _,agent:=range agents {parts=append(parts,agent["cascadeId"],agent["recentSteps"])}
-	b,_:=json.Marshal(parts)
-	h:=sha256.Sum256(b)
-	rev:=hex.EncodeToString(h[:12])
-	v["stepRevision"],v["stepsUnchanged"]=rev,rev==o.StepRevision
-	if rev==o.StepRevision {
-		delete(a,"recentSteps")
-		for _,agent:=range agents {delete(agent,"recentSteps")}
-	}
-}

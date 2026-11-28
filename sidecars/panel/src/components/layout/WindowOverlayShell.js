@@ -36,7 +36,7 @@ import {
   patchText,
 } from '../../core/domPatch.js';
 import { deliverCdpBridgeResponses, getWindowBridgeConfig } from '../../core/httpClient.js';
-import { i18nStore, setI18nLanguage, t } from '../../i18n/index.js';
+import { getEffectiveLocale, i18nStore, setI18nLanguage, t } from '../../i18n/index.js';
 import { createSvgIcon, patchSvgIcon } from '../../icons/SvgIcon.js';
 import {
   buildCapsuleSlotContext,
@@ -68,6 +68,7 @@ import {
   resolveScopedConversation,
   selectConversation,
   startAsyncTelemetryLoop,
+  wakeTelemetryLoop,
   stopAsyncTelemetryLoop,
   telemetryStore,
   triggerPluginUpdate,
@@ -642,6 +643,24 @@ export function mountWindowOverlay() {
     []
   );
 
+  let lastPopoverLayoutSignature = '';
+  let lastStepTableText;
+  let tableWidths = new WeakMap();
+  function syncPopoverLayoutSettings(settings) {
+    if (!popoverOpen) return;
+    const signature = JSON.stringify([
+      settings?.fontScale, settings?.popoverWidthMode, settings?.popoverWidth,
+      resolveSettingsModernUi(settings), settings?.stepTableColumns, settings?.stepTokenComboFormat,
+      settings?.modelDisplayMode, settings?.showUpstreamModel, settings?.showStepAgentBadge,
+      settings?.showStepTurnRail, getEffectiveLocale(),
+    ]);
+    if (signature !== lastPopoverLayoutSignature) {
+      lastPopoverLayoutSignature = signature;
+      tableWidths = new WeakMap();
+      schedulePopoverLayoutSync();
+    }
+  }
+
   let popoverLayoutMicrotaskPending = false;
   function schedulePopoverLayoutSync() {
     if (disposed || !popoverOpen || popoverLayoutMicrotaskPending) return;
@@ -662,7 +681,10 @@ export function mountWindowOverlay() {
     if (!appInstance) {
       appInstance = App({
         onLayoutChange: () => {
-          if (!disposed && popoverOpen) {
+          if (disposed || !popoverOpen || uiStore.getState().activeView !== 'steps') return;
+          const tableText = popoverEl.querySelector('.steps-data-table')?.textContent;
+          if (tableText !== lastStepTableText) {
+            lastStepTableText = tableText;
             schedulePopoverLayoutSync();
           }
         },
@@ -675,6 +697,7 @@ export function mountWindowOverlay() {
   const onPopoverAnimationEnd = (e) => {
     if (disposed || !popoverOpen) return;
     if (e?.target && e.target !== popoverEl) return;
+    tableWidths = new WeakMap();
     positionFloatingElements();
     refreshActiveViewScrollbars();
   };
@@ -713,6 +736,7 @@ export function mountWindowOverlay() {
   let patchedActionToolbar = null;
   let patchedActionToolbarPrevMargin = '';
   let observedWorkbench = null;
+  let themedWorkbench = null;
   let themeObserver = null;
   const mirroredThemeVars = new Map();
   const mirroredTypographyVars = new Map();
@@ -885,8 +909,12 @@ export function mountWindowOverlay() {
   }
 
   function ensureWorkbenchThemeObserved() {
-    const wb = syncWorkbenchThemeVars();
-    syncPortalAppearance(telemetryStore.getState().telemetry?.settings);
+    const wb = document.querySelector('.monaco-workbench') || document.documentElement;
+    if (wb !== themedWorkbench || !themeObserver) {
+      themedWorkbench = wb;
+      syncWorkbenchThemeVars();
+      syncPortalAppearance(telemetryStore.getState().telemetry?.settings);
+    }
     if (wb && wb !== observedWorkbench && themeObserver) {
       observedWorkbench = wb;
       try {
@@ -1112,7 +1140,7 @@ export function mountWindowOverlay() {
   }
 
   function positionFloatingElements() {
-    if (disposed || !capsuleBtn.getBoundingClientRect) return;
+    if (disposed || !(popoverOpen || tooltipOpen || multiOpen) || !capsuleBtn.getBoundingClientRect) return;
     try {
       const bRect = capsuleBtn.getBoundingClientRect();
       if (bRect.width === 0 && bRect.height === 0) return;
@@ -1214,8 +1242,10 @@ export function mountWindowOverlay() {
             const tableEl = pane.querySelector?.('.steps-data-table') || pane.firstElementChild;
             if (!tableEl) continue;
             const paneContentW = getElementContentWidth(pane);
-            let naturalTableW = 0;
-            if (tableEl.style) {
+            const tableText = tableEl.textContent;
+            const measured = tableWidths.get(tableEl);
+            let naturalTableW = measured?.text === tableText ? measured?.width || 0 : 0;
+            if (!naturalTableW && tableEl.style) {
               const wasLocked = Boolean(tableEl.classList?.contains?.('is-cols-locked'));
               const prevW = tableEl.style.width || '';
               const prevMinW = tableEl.style.minWidth || '';
@@ -1248,10 +1278,13 @@ export function mountWindowOverlay() {
                 }
                 tableEl.classList.add('is-cols-locked');
               }
-            } else {
+            } else if (!naturalTableW) {
               naturalTableW = Math.ceil(Number(tableEl.scrollWidth || tableEl.offsetWidth || 0));
             }
             if (naturalTableW > 0) {
+              if (!measured || measured.text !== tableText) {
+                tableWidths.set(tableEl, { text: tableText, width: naturalTableW });
+              }
               const chromeW =
                 paneContentW > 0 && curPopW >= paneContentW
                   ? Math.max(24, curPopW - paneContentW)
@@ -1265,8 +1298,10 @@ export function mountWindowOverlay() {
         }
         const prevPopWidthStyle = popoverEl.style.width || '';
         const nextPopWidthStyle = `${desiredPopW}px`;
-        popoverEl.style.setProperty?.('--wm-popover-w', nextPopWidthStyle);
-        popoverEl.style.width = nextPopWidthStyle;
+        if (prevPopWidthStyle !== nextPopWidthStyle) {
+          popoverEl.style.setProperty?.('--wm-popover-w', nextPopWidthStyle);
+          popoverEl.style.width = nextPopWidthStyle;
+        }
 
         const rawW =
           Number(popoverEl.offsetWidth) ||
@@ -1461,6 +1496,7 @@ export function mountWindowOverlay() {
             resizeObserver.disconnect();
             resizeObserver.observe(titlebar);
             if (document.body) resizeObserver.observe(document.body);
+            resizeObserver.observe(capsuleBtn);
           }
         } catch {
           // 忽略观察器异常
@@ -1550,6 +1586,7 @@ export function mountWindowOverlay() {
     patchClasses(multiPanelEl, { 'is-instant': Boolean(instant && multiOpen) });
     patchAttr(multiPanelEl, 'hidden', !multiOpen);
     if (multiOpen) {
+      wakeTelemetryLoop();
       renderCapsuleTelemetry();
       multiRunningWidget.refs.resumeTicker();
       positionFloatingElements();
@@ -1592,6 +1629,7 @@ export function mountWindowOverlay() {
     patchClasses(hoverTipEl, { 'is-instant': Boolean(instant && targetOpen) });
     patchAttr(hoverTipEl, 'hidden', !tooltipOpen);
     if (tooltipOpen) {
+      wakeTelemetryLoop();
       renderHoverWidgets();
       hoverWidgetHost.resumeTickers();
       positionFloatingElements();
@@ -1614,6 +1652,7 @@ export function mountWindowOverlay() {
     if (popoverOpen === targetOpen) return;
     popoverOpen = targetOpen;
     if (popoverOpen) {
+      wakeTelemetryLoop();
       ensureAppMounted();
     }
     patchClasses(capsuleBtn, { 'is-open': popoverOpen });
@@ -1622,6 +1661,8 @@ export function mountWindowOverlay() {
     patchAttr(popoverEl, 'hidden', !popoverOpen);
     uiStore.setState({ monitorVisible: popoverOpen && !document.hidden }, { sync: true });
     if (popoverOpen) {
+      tableWidths = new WeakMap();
+      syncPopoverLayoutSettings(telemetryStore.getState().telemetry?.settings);
       positionFloatingElements();
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
@@ -1864,10 +1905,7 @@ export function mountWindowOverlay() {
       }
       lastAppliedMountMode = nextMountMode;
       renderCapsuleTelemetry();
-      if (popoverOpen) {
-        positionFloatingElements();
-        schedulePopoverLayoutSync();
-      }
+      syncPopoverLayoutSettings(slice.telemetry?.settings);
     }
   );
 
@@ -1910,6 +1948,7 @@ export function mountWindowOverlay() {
       patchText(multiEmptyTextEl, t('multi.empty'));
       patchText(multiTitleTextEl, t('multi.title'));
       renderCapsuleTelemetry();
+      syncPopoverLayoutSettings(telemetryStore.getState().telemetry?.settings);
     }
   );
 
@@ -2026,7 +2065,6 @@ export function mountWindowOverlay() {
       uiStore.setState({ monitorVisible: popoverOpen });
       if (multiOpen) renderCapsuleTelemetry();
       syncHostRouteIfChanged();
-      void fetchTelemetry({ force: false });
     }
   };
 
@@ -2036,9 +2074,7 @@ export function mountWindowOverlay() {
   function flushHostDomMutationCheck() {
     if (disposed) return;
     syncHostRouteIfChanged();
-    if (!observedWorkbench) {
-      ensureWorkbenchThemeObserved();
-    }
+    if (!themedWorkbench?.isConnected) ensureWorkbenchThemeObserved();
     const dock = resolveRuntimeDockTarget();
     if (!isDockPlacementSynced(dock)) {
       scheduleDockSync();
@@ -2069,11 +2105,14 @@ export function mountWindowOverlay() {
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => updateResponsiveLayout());
       if (document.body) resizeObserver.observe(document.body);
+      resizeObserver.observe(capsuleBtn);
     }
     if (typeof MutationObserver !== 'undefined') {
       themeObserver = new MutationObserver(() => {
+        tableWidths = new WeakMap();
         syncWorkbenchThemeVars();
         syncPortalAppearance(telemetryStore.getState().telemetry?.settings);
+        schedulePopoverLayoutSync();
       });
       if (document.head) {
         themeObserver.observe(document.head, {
@@ -2129,14 +2168,14 @@ export function mountWindowOverlay() {
   navigator?.windowControlsOverlay?.addEventListener?.('geometrychange', onWindowResize);
 
   const watchdogTimer = setInterval(() => {
-    if (disposed) return;
+    if (disposed || document.hidden) return;
     syncHostRouteIfChanged();
     ensureWorkbenchThemeObserved();
     const dock = resolveRuntimeDockTarget();
     if (!isDockPlacementSynced(dock)) {
       ensureCapsuleDocked();
     }
-  }, 1200);
+  }, 12_000);
 
   ensureCapsuleDocked();
   renderCapsuleTelemetry();
@@ -2150,12 +2189,13 @@ export function mountWindowOverlay() {
   } else if (carryOverTooltipOpen) {
     setTooltipOpen(true, { instant: true });
   }
-  const stopPolling = startAsyncTelemetryLoop(2000);
+  const stopPolling = startAsyncTelemetryLoop(1800, () => popoverOpen || tooltipOpen || multiOpen);
 
   const handle = {
     bundleVersion,
-    [WINDOW_OVERLAY_METHODS.ensureAlive]() {
+    [WINDOW_OVERLAY_METHODS.ensureAlive](checkPlacement = true) {
       if (disposed) return false;
+      if (!checkPlacement && capsuleHost.isConnected && portalHost.isConnected) return true;
       return ensureCapsuleDocked();
     },
     [WINDOW_OVERLAY_METHODS.syncHostRoute]() {

@@ -2,6 +2,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -61,14 +62,19 @@ type Summary struct {
 	ID, ParentID, RootID, ForkID, Title, Source, Status, Account, Workspace, AgentName, AgentKind string
 	File, Transcript, Signature string
 	Modified, Created, Seq int64
+	FileModified int64 `json:"-"` // DB/WAL mtime, separate from the host summary.
 	Count, Ordinal int
 	Archived, NotIdle, Killed bool
+	BackgroundTaskOnly bool
+	ActivityStarted int64
+	ActivityTool, ActivityDetail string
+	TaskSteps jsonx.Object
 }
 
 func (s Summary) Running() bool {
 	return !s.Killed && !s.Archived && (s.NotIdle || s.Status == "CASCADE_RUN_STATUS_RUNNING" ||
 		s.Status == "CASCADE_RUN_STATUS_BUSY" || s.Status == "CASCADE_RUN_STATUS_CANCELING" ||
-		s.Status == "running" || s.Status == "busy")
+		s.Status == "running" || s.Status == "busy" || s.Status == "waiting")
 }
 
 type Step struct {
@@ -202,6 +208,9 @@ func (s *Summary) readMeta(m jsonx.Object) {
 	s.Source,s.Status,s.Account,s.Workspace = jsonx.Str(m["appSource"]),jsonx.Str(m["status"]),jsonx.Str(m["accountName"]),jsonx.Str(m["workspaceUri"])
 	s.AgentKind,s.AgentName,s.Ordinal = jsonx.Str(m["agentKind"]),jsonx.First(m["agentName"],m["customRole"],m["agentCustomRole"]),int(jsonx.Int(m["agentOrdinal"]))
 	s.NotIdle,s.Killed,s.Signature = jsonx.Bool(m["notFullyIdle"]),jsonx.Bool(m["killed"]),jsonx.Str(m["goSourceSig"])
+	s.BackgroundTaskOnly=jsonx.Bool(m["isBackgroundTaskOnly"])
+	s.ActivityStarted,s.ActivityTool,s.ActivityDetail=jsonx.Int(m["goActivityStarted"]),jsonx.Str(m["goActivityTool"]),jsonx.Str(m["goActivityDetail"])
+	s.TaskSteps=jsonx.Obj(m["goTaskSteps"])
 }
 
 func (l *Store) Walk(ctx context.Context, id string, details bool, visit func(string,Step)) error {
@@ -248,52 +257,64 @@ func (l *Store) Steps(ctx context.Context, id string) ([]Step,error) {
 // Put merges fields owned by Go into existing metadata. It retains reverted
 // or host-trimmed steps and never restores prompt details to a redacted entry.
 func (l *Store) Put(ctx context.Context, c Summary, steps []Step) error {
-	return l.PutSource(ctx,c,steps,nil,false)
+	_,err := l.PutSource(ctx,&c,steps,nil,false)
+	return err
 }
 
-func (l *Store) PutSource(ctx context.Context,c Summary,steps []Step,rejected []StepSlot,force bool) error {
+// PutSource records the new sequence in source only if the transaction commits a change.
+func (l *Store) PutSource(ctx context.Context,source *Summary,steps []Step,rejected []StepSlot,force bool) (bool,error) {
+	c := *source
 	tx,err := l.db.BeginTx(ctx,nil)
-	if err != nil { return err }; defer tx.Rollback()
+	if err != nil { return false,err }; defer tx.Rollback()
 	lower := strings.ToLower(c.ID)
 	var oldID string
 	var old []byte
 	var archived bool
 	var oldCount int
 	err = tx.QueryRowContext(ctx,"SELECT cascade_id,is_archived,step_count,meta_json FROM conversations WHERE lower_id=?",lower).Scan(&oldID,&archived,&oldCount,&old)
-	if err != nil && !errors.Is(err,sql.ErrNoRows) { return err }
-	if archived { return nil }
+	if err != nil && !errors.Is(err,sql.ErrNoRows) { return false,err }
+	if archived { return false,nil }
 	m := make(map[string]json.RawMessage)
-	if len(old) != 0 { if err := json.Unmarshal(old,&m); err != nil { return err } }
+	if len(old) != 0 { if err := json.Unmarshal(old,&m); err != nil { return false,err } }
 	if m == nil { m = make(map[string]json.RawMessage) }
 	if len(oldID) != 0 { c.ID = oldID }
 	var previous string
 	_ = json.Unmarshal(m["goSourceSig"],&previous)
-	if !force && c.Signature != "" && c.Signature == previous { return nil }
+	if !force && c.Signature != "" && c.Signature == previous { return false,nil }
 	var discard map[StepSlot]bool
 	if NeedsStepRepair(previous) && len(rejected)>0 {
 		discard=make(map[StepSlot]bool,len(rejected))
 		for _,slot:=range rejected {discard[slot]=true}
 		for _,s:=range steps {delete(discard,StepSlot{s.Index,s.Created})}
 	}
+	metaChanged:=oldID==""
 	for k,v := range (jsonx.Object{"title":c.Title,"parentConversationId":c.ParentID,"rootConversationId":c.RootID,"forkParentConversationId":c.ForkID,
-		"lastModifiedMs":c.Modified,"createdAtMs":c.Created,"appSource":c.Source,"workspaceUri":c.Workspace,"accountName":c.Account,
+		"createdAtMs":c.Created,"appSource":c.Source,"workspaceUri":c.Workspace,"accountName":c.Account,
 		"agentName":c.AgentName,"agentKind":c.AgentKind,"agentOrdinal":c.Ordinal,"status":c.Status,"notFullyIdle":c.NotIdle,"killed":c.Killed,
-		"goSourceSig":c.Signature,"archived":c.Archived}) {
+		"archived":c.Archived,"isBackgroundTaskOnly":c.BackgroundTaskOnly,"goActivityStarted":c.ActivityStarted,
+		"goTaskSteps":c.TaskSteps}) {
 		if v == "" && len(m[k]) != 0 { continue }
-		m[k],_ = json.Marshal(v)
+		value,_:=json.Marshal(v)
+		if k=="goTaskSteps" && len(m[k])==0 && c.TaskSteps==nil || k=="goActivityStarted" && len(m[k])==0 && c.ActivityStarted==0 || k=="isBackgroundTaskOnly" && len(m[k])==0 && !c.BackgroundTaskOnly {continue}
+		metaChanged=metaChanged || !bytes.Equal(m[k],value)
+		m[k]=value
 	}
-	b,err := json.Marshal(m)
-	if err != nil { return err }
+	for k,v:=range map[string]string{"goActivityTool":c.ActivityTool,"goActivityDetail":c.ActivityDetail} {
+		if len(m[k])==0 && v=="" {continue}
+		value,_:=json.Marshal(v)
+		metaChanged=metaChanged || !bytes.Equal(m[k],value)
+		m[k]=value
+	}
 	type previousStep struct { pos int; account string }
 	history:=make(map[StepSlot]previousStep,oldCount)
 	first:=make(map[int]previousStep,oldCount)
 	var pruned []int
 	next:=oldCount
 	rows,err := tx.QueryContext(ctx,"SELECT pos,accounting_json FROM steps WHERE cascade_id=? ORDER BY pos",c.ID)
-	if err != nil { return err }
+	if err != nil { return false,err }
 	for rows.Next() {
 		var pos int; var a []byte
-		if err = rows.Scan(&pos,&a); err != nil { rows.Close(); return err }
+		if err = rows.Scan(&pos,&a); err != nil { rows.Close(); return false,err }
 		next=max(next,pos+1)
 		if s,e := unpack(a,nil); e == nil {
 			slot:=StepSlot{s.Index,s.Created}
@@ -306,7 +327,8 @@ func (l *Store) PutSource(ctx context.Context,c Summary,steps []Step,rejected []
 			if _,ok:=first[s.Index];!ok {first[s.Index]=p}
 		}
 	}
-	if err = rows.Err(); err != nil { rows.Close(); return err }; rows.Close()
+	if err = rows.Err(); err != nil { rows.Close(); return false,err }; rows.Close()
+	stepsChanged:=false
 	for _,s := range steps {
 		p,ok:=history[StepSlot{s.Index,s.Created}]
 		if !ok {
@@ -316,33 +338,49 @@ func (l *Store) PutSource(ctx context.Context,c Summary,steps []Step,rejected []
 		if !ok {pos=next;next++}
 		if s.Account=="" {s.Account=p.account}
 		a,d,err := split(s)
-		if err != nil { return err }
+		if err != nil { return false,err }
 		var detail any
 		if len(d) != 0 { detail = string(d) }
-		if _,err := tx.ExecContext(ctx,`INSERT INTO steps(cascade_id,pos,accounting_json,detail_json) VALUES(?,?,?,?)
+		result,err := tx.ExecContext(ctx,`INSERT INTO steps(cascade_id,pos,accounting_json,detail_json) VALUES(?,?,?,?)
 			ON CONFLICT(cascade_id,pos) DO UPDATE SET accounting_json=excluded.accounting_json,
 			detail_json=CASE WHEN excluded.detail_json IS NULL THEN steps.detail_json
 				WHEN json_valid(steps.detail_json) THEN json_patch(steps.detail_json,excluded.detail_json)
-				ELSE excluded.detail_json END`,c.ID,pos,string(a),detail); err != nil { return err }
+				ELSE excluded.detail_json END
+			WHERE steps.accounting_json IS NOT excluded.accounting_json OR (excluded.detail_json IS NOT NULL AND
+				excluded.detail_json IS NOT steps.detail_json AND
+				steps.detail_json IS NOT CASE WHEN json_valid(steps.detail_json) THEN json_patch(steps.detail_json,excluded.detail_json)
+				ELSE excluded.detail_json END)`,c.ID,pos,string(a),detail)
+		if err != nil { return false,err }
+		n,_:=result.RowsAffected()
+		stepsChanged=stepsChanged || n>0
 	}
 	if len(pruned)>0 {
 		for _,pos:=range pruned {
-			if _,err:=tx.ExecContext(ctx,"DELETE FROM steps WHERE cascade_id=? AND pos=?",c.ID,pos);err!=nil {return err}
+			if _,err:=tx.ExecContext(ctx,"DELETE FROM steps WHERE cascade_id=? AND pos=?",c.ID,pos);err!=nil {return false,err}
 		}
 		// Move positions out of the way before compacting, so the shared
 		// primary key never clashes and step_count remains the row count.
-		if _,err:=tx.ExecContext(ctx,"UPDATE steps SET pos=-pos-1 WHERE cascade_id=?",c.ID);err!=nil {return err}
+		if _,err:=tx.ExecContext(ctx,"UPDATE steps SET pos=-pos-1 WHERE cascade_id=?",c.ID);err!=nil {return false,err}
 		if _,err:=tx.ExecContext(ctx,`WITH positions AS MATERIALIZED (
 			SELECT pos AS old_pos, row_number() OVER (ORDER BY pos DESC)-1 AS new_pos FROM steps WHERE cascade_id=?
 		)
-		UPDATE steps AS s SET pos=p.new_pos FROM positions AS p WHERE s.cascade_id=? AND s.pos=p.old_pos`,c.ID,c.ID);err!=nil {return err}
-		if err:=tx.QueryRowContext(ctx,"SELECT count(*) FROM steps WHERE cascade_id=?",c.ID).Scan(&next);err!=nil {return err}
+		UPDATE steps AS s SET pos=p.new_pos FROM positions AS p WHERE s.cascade_id=? AND s.pos=p.old_pos`,c.ID,c.ID);err!=nil {return false,err}
+		if err:=tx.QueryRowContext(ctx,"SELECT count(*) FROM steps WHERE cascade_id=?",c.ID).Scan(&next);err!=nil {return false,err}
 	}
+	// A WAL checkpoint or host maintenance can change the source stamp
+	// without changing the conversation. Only meaningful changes advance the ledger.
+	if !metaChanged && !stepsChanged && len(pruned)==0 && next==oldCount && !NeedsStepRepair(previous) {return false,nil}
+	m["lastModifiedMs"],_ = json.Marshal(c.Modified)
+	m["goSourceSig"],_ = json.Marshal(c.Signature)
+	b,err := json.Marshal(m)
+	if err != nil { return false,err }
 	var seq int64
-	if err := tx.QueryRowContext(ctx,"UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='last_write_seq' RETURNING value").Scan(&seq); err != nil { return err }
+	if err := tx.QueryRowContext(ctx,"UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='last_write_seq' RETURNING value").Scan(&seq); err != nil { return false,err }
 	if _,err := tx.ExecContext(ctx,`INSERT INTO conversations(cascade_id,lower_id,is_archived,step_count,write_seq,updated_at_ms,meta_json)
 		VALUES(?,?,?,?,?,?,?) ON CONFLICT(lower_id) DO UPDATE SET is_archived=excluded.is_archived,step_count=excluded.step_count,
 		write_seq=excluded.write_seq,updated_at_ms=excluded.updated_at_ms,meta_json=excluded.meta_json`,
-		c.ID,lower,c.Archived,next,seq,time.Now().UnixMilli(),string(b)); err != nil { return err }
-	return tx.Commit()
+		c.ID,lower,c.Archived,next,seq,time.Now().UnixMilli(),string(b)); err != nil { return false,err }
+	if err:=tx.Commit();err!=nil {return false,err}
+	source.Seq=seq
+	return true,nil
 }

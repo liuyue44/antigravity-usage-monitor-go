@@ -30,6 +30,8 @@
 
 ## 架构与实测性能
 
+v1.5.7 面板同步了越南语与 VND、12 列 Bento 布局、VS Code 与 Remote SSH 集成、Swarm 界面翻译，以及仅显示运行中会话和关闭已保存账号配额自动刷新的选项。
+
 本仓库基于上游重构为**单文件纯 Go 静态二进制后端**（`bin/usage-monitor` / `bin/usage-monitor.exe`，`CGO_ENABLED=0`，内置纯 Go SQLite 驱动 `modernc.org/sqlite`），同时 100% 兼容原有本地 SQLite 轨迹账本、配置与预编译面板前端（`defineComponent` + `domPatch` 增量修补与 Shadow DOM 隔离）：
 
 - **常驻内存直降约 86%**：实机总常驻物理内存仅 **~45 MB**（`serve-sidecar` 约 33 MB + 休眠 `serve-mcp` 约 11 MB），原版约 322 MB。

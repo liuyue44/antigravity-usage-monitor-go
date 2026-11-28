@@ -101,6 +101,7 @@ func localize(html,lang string) string {
 	titles:=map[string]string{
 		"zh-CN":"Antigravity 用量监控","zh-TW":"Antigravity 用量監控","en-US":"Antigravity Usage Monitor","ja-JP":"Antigravity 使用量モニター",
 		"ko-KR":"Antigravity 사용량 모니터","de-DE":"Antigravity Nutzungsmonitor","fr-FR":"Moniteur d’utilisation Antigravity",
+		"vi-VN":"Giám sát Dung lượng &amp; Tốc độ",
 	}
 	html=strings.Replace(html,`<html lang="zh-CN">`,`<html lang="`+lang+`">`,1)
 	if title:=titles[lang];title!="" {

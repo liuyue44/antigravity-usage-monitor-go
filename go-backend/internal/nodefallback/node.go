@@ -51,8 +51,23 @@ func Call(ctx context.Context,p paths.Paths,path,method string,data jsonx.Object
 	if !Required(path,data) {return res,errors.New("management fallback is unavailable for this route")}
 	timeout:=30*time.Second
 	if path=="/api/plugin-update" || path=="/api/accounts/update" || path=="/api/session-migration/migrate" || path=="/api/settings" && (data["__sessionMigrationAction"]=="migrate" || data["__accountAction"]!=nil) {timeout=120*time.Second}
+	return dispatch(ctx,p,jsonx.Object{"pathname":path,"method":method,"data":data},timeout)
+}
+
+// Internal actions are reached by the Go host, never by an HTTP request.
+func Internal(ctx context.Context,p paths.Paths,action string,data jsonx.Object) (jsonx.Object,error) {
+	res,err:=dispatch(ctx,p,jsonx.Object{"internal":action,"data":data},20*time.Second)
+	if err!=nil {return nil,err}
+	if res.Status!=200 {return nil,fmt.Errorf("node management action %s: HTTP %d",action,res.Status)}
+	var result jsonx.Object
+	err=json.Unmarshal([]byte(res.Body),&result)
+	return result,err
+}
+
+func dispatch(ctx context.Context,p paths.Paths,request jsonx.Object,timeout time.Duration) (Response,error) {
+	var res Response
 	ctx,cancel:=context.WithTimeout(ctx,timeout);defer cancel()
-	in,err:=json.Marshal(jsonx.Object{"pathname":path,"method":method,"data":data});if err!=nil{return res,err}
+	in,err:=json.Marshal(request);if err!=nil{return res,err}
 	cmd:=command(ctx,p,filepath.Join("backend","one-shot-dispatch.mjs"))
 	cmd.Stdin=bytes.NewReader(in)
 	cmd.Stderr=os.Stderr

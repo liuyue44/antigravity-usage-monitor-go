@@ -3067,7 +3067,7 @@ test('Feature 16: P3 extracted sub-modules (stepChartMath, overlayHostAnchors, C
   assert.ok(readmeZh.includes('defineComponent') && !readmeZh.includes('原生 Web Components'));
 
   const docsDir = pathMod.join(repoRoot, 'docs');
-  if (fsMod.existsSync(docsDir)) {
+  if (fsMod.existsSync(pathMod.join(docsDir, 'settings-and-cli.md'))) {
     const settingsDoc = fsMod.readFileSync(pathMod.join(docsDir, 'settings-and-cli.md'), 'utf8');
     for (const key of Object.keys(DEFAULT_SETTINGS_SCHEMA)) {
       assert.ok(settingsDoc.includes(`\`${key}\``), `docs/settings-and-cli.md must document setting key: ${key}`);

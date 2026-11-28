@@ -45,12 +45,14 @@ func Defaults() Values {
 		"language": "auto", "displayCurrency": "auto", "themeAccent": "host", "fontScale": "md",
 		"modernUi": true, "experimentalModernUi": true, "weeklyTokenBudget": 150000000, "weeklyCostBudget": 100,
 		"weeklyLimitMode": "official", "modelDisplayMode": "short", "showUpstreamModel": false,
-		"pluginUpdateMode": "manual", "autoUpdatePlugin": false, "windowMountMode": "dual", "enableWindowOverlay": true,
+		"pluginUpdateMode": "manual", "autoUpdatePlugin": false, "windowMountMode": "dual", "vsCodeMountMode": "composer", "enableWindowOverlay": true,
 		"popoverWidthMode": "auto", "popoverWidth": 580, "enableCliStatusLine": true, "cliStatusLineSlots": nil,
-		"standalonePort": 0, "autoConfigureLaunch": true, "enableRemoteSshTelemetry": true, "showTopbarMultiSession": true,
+		"standalonePort": 0, "autoConfigureLaunch": true, "enableRemoteSshTelemetry": true, "topbarMultiSessionMode": "show", "showTopbarMultiSession": true,
 		"contextAgentMode": "main", "topbarCapsuleSlots": slices.Clone(Topbar),
 		"hoverModules": slices.Clone(modules[:3]), "hoverSyncOverviewMetrics": true, "hoverMetricStyle": "medium",
+		"hoverMetricRows": 1, "hoverMetricSizes": Values{}, "hoverMetricTextMode": "title",
 		"hoverMetrics": slices.Clone(metrics[:4]), "overviewModules": slices.Clone(modules), "overviewMetricStyle": "medium",
+		"overviewMetricRows": 1, "overviewMetricSizes": Values{}, "overviewMetricTextMode": "title",
 		"overviewMetrics": slices.Clone(metrics[:4]), "quotaDisplayMode": "used",
 		"showStepTurnRail": false, "showStepAgentBadge": true, "showStepSpeedColor": false, "showStepFilterToolbar": false,
 		"stepTokenComboFormat": "context:in:cache", "stepTableColumns": strings.Fields("step model tps ttft tokens_combo cache cost"),
@@ -69,12 +71,13 @@ func choose(v, fallback string, allowed string) string {
 }
 
 func Language(v any) string {
-	switch s := strings.ReplaceAll(lower(v), "_", "-"); {
+	s, _, _ := strings.Cut(strings.ReplaceAll(lower(v), "_", "-"), ".")
+	switch {
 	case s == "auto" || s == "system": return "auto"
-	case strings.HasPrefix(s,"zh-hant") || s == "zh-tw" || s == "zh-hk" || s == "zh-mo": return "zh-TW"
+	case s == "zh-hant" || strings.HasPrefix(s,"zh-hant-") || s == "zh-tw" || s == "zh-hk" || s == "zh-mo": return "zh-TW"
 	default:
 		prefix, _, _ := strings.Cut(s, "-")
-		return map[string]string{"zh":"zh-CN", "en":"en-US", "ja":"ja-JP", "ko":"ko-KR","de":"de-DE","fr":"fr-FR"}[prefix]
+		return map[string]string{"zh":"zh-CN", "en":"en-US", "ja":"ja-JP", "ko":"ko-KR","de":"de-DE","fr":"fr-FR","vi":"vi-VN"}[prefix]
 	}
 }
 
@@ -107,14 +110,20 @@ func CLISlots(v any) []string {
 	if raw, ok := v.(string); ok {
 		s = strings.FieldsFunc(raw, func(r rune) bool { return strings.ContainsRune(" ,|:\t\r\n",r) })
 	}
-	out := selectList(s,Slots,6,strings.ToLower)
+	out := selectList(s,Slots,6,capsuleSlot)
 	if len(out) == 0 { return nil }
 	return out
 }
 
 func EffectiveCLISlots(v Values) []string {
 	if s := CLISlots(v["cliStatusLineSlots"]); s != nil { return s }
+	if s := CLISlots(v["topbarCapsuleSlots"]); s != nil && !slices.Equal(s,Topbar) { return s }
 	return slices.Clone(Presets["balanced"])
+}
+
+func capsuleSlot(slot string) string {
+	if slot == "step_cost" { return "cost" }
+	return slot
 }
 
 func off(v any) bool {
@@ -122,6 +131,34 @@ func off(v any) bool {
 	switch lower(v) { case "false","0","off": return true }
 	n, numeric := jsonx.Number(v)
 	return numeric && n == 0 && jsonx.Str(v) == ""
+}
+
+func multiSessionMode(v, legacy any) string {
+	if b, ok := v.(bool); ok { legacy = b }
+	switch lower(v) {
+	case "running_only", "running", "active_only", "when_running":
+		return "running_only"
+	case "hide", "hidden", "off", "false":
+		return "hide"
+	case "show", "always", "on", "true":
+		return "show"
+	}
+	if legacy == false { return "hide" }
+	return "show"
+}
+
+func quotaRefreshMinutes(v any) int {
+	if raw, ok := v.(string); ok {
+		switch lower(raw) {
+		case "off", "disabled", "none":
+			return 0
+		}
+		v = strings.TrimSpace(raw)
+	}
+	if n, ok := jsonx.Number(v); ok && slices.Contains([]float64{0,10,30,60,180,360,720,1440}, n) {
+		return int(n)
+	}
+	return 60
 }
 
 var modelID = regexp.MustCompile("^(MODEL_[A-Z0-9_]{1,120}|model:[a-z0-9][a-z0-9._-]{0,119})$")
@@ -136,7 +173,9 @@ func Normalize(in Values) Values {
 	out["fontScale"] = choose(lower(in["fontScale"]),"md","sm md lg xl")
 	out["modernUi"] = !off(in["modernUi"])
 	out["experimentalModernUi"] = out["modernUi"]
-	for _, key := range []string{"enableCliStatusLine","showTopbarMultiSession","hoverSyncOverviewMetrics","showStepAgentBadge","contextWindowMainEnabled"} { out[key] = in[key] != false }
+	for _, key := range []string{"enableCliStatusLine","hoverSyncOverviewMetrics","showStepAgentBadge","contextWindowMainEnabled"} { out[key] = in[key] != false }
+	multi := multiSessionMode(in["topbarMultiSessionMode"], in["showTopbarMultiSession"])
+	out["topbarMultiSessionMode"], out["showTopbarMultiSession"] = multi, multi != "hide"
 	for _, key := range []string{"autoConfigureLaunch","enableRemoteSshTelemetry","experimentalQuotaReservation"} { out[key] = !off(in[key]) }
 	for _, key := range []string{"developerModeEnabled","showStepTurnRail","showStepSpeedColor","showStepFilterToolbar"} { out[key] = in[key] == true }
 	risky := out["developerModeEnabled"] == true && in["riskyFeaturesEnabled"] == true
@@ -169,27 +208,25 @@ func Normalize(in Values) Values {
 	default: mode = "dual"; if in["enableWindowOverlay"] == false { mode = "sidebar" }
 	}
 	out["windowMountMode"],out["enableWindowOverlay"] = mode,mode != "sidebar"
-	out["popoverWidthMode"] = choose(lower(in["popoverWidthMode"]),"auto","auto custom")
-	if n, ok := jsonx.Number(in["popoverWidth"]); ok && n > 0 { out["popoverWidth"] = min(1080,max(440,int(n+0.5))) }
+	if m := lower(in["vsCodeMountMode"]); m == "dual" || m == "topbar" { out["vsCodeMountMode"] = "dual" }
+	switch lower(in["popoverWidthMode"]) { case "custom", "fixed": out["popoverWidthMode"] = "custom" }
+	if n, ok := jsonx.Number(in["popoverWidth"]); ok && n > 0 { out["popoverWidth"] = int(min(1080,max(440,n+0.5))) }
 	if n := jsonx.Num(in["standalonePort"]); n >= 1024 && n <= 65535 && n == float64(int(n)) { out["standalonePort"] = int(n) }
-	if n := jsonx.Num(in["accountQuotaRefreshMinutes"]); slices.Contains([]float64{10,30,60,180,360,720,1440},n) { out["accountQuotaRefreshMinutes"] = int(n) }
-	out["contextAgentMode"] = choose(jsonx.Str(in["contextAgentMode"]),"main","main auto")
+	out["accountQuotaRefreshMinutes"] = quotaRefreshMinutes(in["accountQuotaRefreshMinutes"])
+	out["contextAgentMode"] = choose(lower(in["contextAgentMode"]),"main","main auto")
 	out["quotaDisplayMode"] = choose(lower(in["quotaDisplayMode"]),"used","used remaining")
-	for _, k := range []string{"hoverMetricStyle","overviewMetricStyle"} { out[k] = choose(lower(in[k]),"medium","medium large") }
 	if s := CLISlots(in["cliStatusLineSlots"]); s != nil { out["cliStatusLineSlots"] = s }
-	if s := selectList(list(in["topbarCapsuleSlots"]),Slots,5,nil); len(s) != 0 { out["topbarCapsuleSlots"] = s }
+	if s := list(in["topbarCapsuleSlots"]); s != nil {
+		p := selectList(s,Slots,5,capsuleSlot)
+		if len(p)==0 { p=[]string{"context"} }
+		out["topbarCapsuleSlots"] = p
+	}
 	if s := list(in["hoverModules"]); s != nil { out["hoverModules"] = selectList(s,modules,4,nil) }
 	if s := list(in["overviewModules"]); s != nil {
 		p := selectList(s,modules,4,nil); if len(p) == 0 { p = []string{"metrics"} }; out["overviewModules"] = p
 	}
-	for _, k := range []string{"hoverMetrics","overviewMetrics"} {
-		s := list(in[k])
-		if k == "hoverMetrics" && s == nil { if legacy := list(in["hoverLargeMetrics"]); legacy != nil { s = append(slices.Clone(legacy),metrics[:4]...) } }
-		if s != nil {
-			p := selectList(s,metrics,4,func(k string) string { if k == "cost" { return "step_cost" }; return k })
-			if len(p) == 0 { p = []string{"tps"} }
-			out[k] = p
-		}
+	for _, section := range []string{"hover", "overview"} {
+		normalizeMetricLayout(in, out, section)
 	}
 	if s := list(in["stepTableColumns"]); s != nil {
 		p := selectList(s,columns,len(columns),nil)
@@ -228,7 +265,10 @@ func tokenCombo(raw string) string {
 		case "body","resp","response","text","正文","回复": x = "reply"
 		case "all","sum","总计","总token": x = "total"
 		}
-		if choose(x,"","context in cache out think reply total") != "" && !slices.Contains(out,x) { out = append(out,x) }
+		if choose(x,"","context in cache out think reply total") != "" && !slices.Contains(out,x) {
+			out = append(out,x)
+			if len(out)==4 { break }
+		}
 	}
 	return strings.Join(out,":")
 }
@@ -271,6 +311,8 @@ func (s *Store) Update(patch Values, reset bool) (Values,error) {
 	if reset {
 		current = Defaults()
 	} else {
+		current = Normalize(current)
+		previousHoverStyle, previousOverviewStyle := current["hoverMetricStyle"], current["overviewMetricStyle"]
 		for k,v := range patch {
 			if strings.HasPrefix(k,"__") || k=="endpointId" || k=="modelContextWindows" {continue}
 			if k=="weeklyCostBudget" || k=="weeklyTokenBudget" || k=="weeklyTokenLimit" {
@@ -279,6 +321,25 @@ func (s *Store) Update(patch Values, reset bool) (Values,error) {
 			current[k]=v
 		}
 		if v,ok:=patch["experimentalModernUi"];ok {if _,newer:=patch["modernUi"];!newer {current["modernUi"]=v}}
+		if mode, explicit := patch["topbarMultiSessionMode"]; explicit {
+			current["topbarMultiSessionMode"] = multiSessionMode(mode, patch["showTopbarMultiSession"])
+		} else if show, ok := patch["showTopbarMultiSession"].(bool); ok {
+			current["topbarMultiSessionMode"] = multiSessionMode(nil, show)
+		}
+		for _, section := range []string{"hover", "overview"} {
+			style, rows, sizes := section+"MetricStyle", section+"MetricRows", section+"MetricSizes"
+			if next, hasStyle := patch[style]; hasStyle {
+				_, hasRows := patch[rows]
+				_, hasSizes := patch[sizes]
+				_, hasMetrics := patch[section+"Metrics"]
+				previous := previousOverviewStyle
+				if section == "hover" { previous = previousHoverStyle }
+				if !hasRows && !hasSizes && (!hasMetrics || metricStyle(next) != previous) {
+					delete(current, rows)
+					delete(current, sizes)
+				}
+			}
+		}
 		for _, pair := range [][2]string{{"showUpstreamModel","modelDisplayMode"},{"autoUpdatePlugin","pluginUpdateMode"},{"enableWindowOverlay","windowMountMode"},{"weeklyTokenLimit","weeklyTokenBudget"}} {
 			if v, ok := patch[pair[0]]; ok {
 				if _, newer := patch[pair[1]]; !newer {

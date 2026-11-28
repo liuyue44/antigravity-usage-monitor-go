@@ -263,7 +263,8 @@ func Run(ctx context.Context,p paths.Paths,args []string,input io.Reader,out,std
 		_ = fsatomic.ReadJSON(filepath.Join(cli,"settings.json"),&legacy)
 		model=jsonx.Str(legacy["model"])
 	}
-	o:=options{slots:slots,multi:cfg["showTopbarMultiSession"]!=false,anomaly:true,color:!f.noColor && os.Getenv("NO_COLOR")=="",
+	multi:=cfg["topbarMultiSessionMode"]
+	o:=options{slots:slots,multi:multi=="show" || multi=="running_only" && cap.roots>0,anomaly:true,color:!f.noColor && os.Getenv("NO_COLOR")=="",
 		language:lang,gauge:f.gauge,model:model,effort:jsonx.Str(m["effort"]),mode:jsonx.Str(in["cycle_mode"]),vim:jsonx.Str(jsonx.Obj(in["vim"])["mode"]),width:width}
 	if f.multi!=nil {o.multi=*f.multi};if f.anomaly!=nil{o.anomaly=*f.anomaly}
 	if f.json {return json.NewEncoder(out).Encode(jsonValue(cap,o,now))}

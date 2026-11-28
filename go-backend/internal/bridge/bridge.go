@@ -23,6 +23,7 @@ import (
 	"usage-monitor/internal/jsonx"
 	"usage-monitor/internal/lease"
 	"usage-monitor/internal/ls"
+	"usage-monitor/internal/nodefallback"
 	"usage-monitor/internal/settings"
 	"usage-monitor/internal/telemetry"
 	"usage-monitor/internal/web"
@@ -34,11 +35,13 @@ type Controller struct {
 	wake chan struct{}
 	mu sync.RWMutex
 	renderers []target
+	remotes map[string]*remoteHost
 }
 
 func New(s *web.Service,role string) *Controller {
 	b:=&Controller{service:s,role:role,wake:make(chan struct{},1)}
 	s.Changed=b.Notify
+	s.RemoteTelemetry=b.remoteSnapshot
 	s.Telemetry.LS.SetFallback(b.rpc)
 	return b
 }
@@ -112,6 +115,11 @@ type runtimeBridge struct {
 	stand *web.Server
 	standPort int
 	lastWarm time.Time
+	hostI18n hostTranslations
+	remotes map[string]*remoteHost
+	vsCode vsCodeSupport
+	authorities map[string]remoteAuthority
+	nextVsCodeProvision time.Time
 }
 
 func (b *Controller) runOwned(ctx context.Context,owner *lease.Owner,state lease.State) error {
@@ -129,8 +137,14 @@ func (b *Controller) runOwned(ctx context.Context,owner *lease.Owner,state lease
 	defer func(){
 		stop()
 		if rt.stand!=nil {rt.stand.Stop()}
-		if !lease.HasFreshSidecarLeaseOther(lease.Read(owner.Path),time.Now(),os.Getpid()) {rt.dispose()}
-		b.mu.Lock();b.renderers=nil;b.mu.Unlock()
+		if !lease.HasFreshSidecarLeaseOther(lease.Read(owner.Path),time.Now(),os.Getpid()) {
+			rt.dispose()
+			disposeCtx,cancel:=context.WithTimeout(context.Background(),1500*time.Millisecond)
+			rt.hostI18n.clear(disposeCtx)
+			cancel()
+		}
+		b.mu.Lock();b.renderers,b.remotes=nil,nil;b.mu.Unlock()
+		for _,r:=range rt.remotes {r.close()}
 	}()
 	lastVersion:=time.Time{}
 	for ctx.Err()==nil {
@@ -211,32 +225,53 @@ func (rt *runtimeBridge) discover(ctx context.Context) (all []target,foundFile,s
 
 func (b *Controller) poll(ctx,ownerCtx context.Context,rt *runtimeBridge,cfg settings.Values,version string,state *lease.State) {
 	targets,found,stale:=rt.discover(ctx)
+	enabled:=cfg["enableWindowOverlay"]!=false
+	state.HostI18nAppliedCount=rt.hostI18n.sync(ctx,b.service.Paths,rt.token,targets,enabled)
+	rt.vsCode.refresh(b.service.Paths)
+	if cfg["autoConfigureLaunch"]!=false && rt.vsCode.installed && (rt.vsCode.stable || rt.vsCode.insiders || rt.vsCode.portable || rt.vsCode.cli) &&
+		time.Now().After(rt.nextVsCodeProvision) && b.service.Telemetry.LS.Address()!="test.invalid" {
+		rt.nextVsCodeProvision=time.Now().Add(15*time.Minute)
+		go func(){_,_ = nodefallback.Internal(ownerCtx,b.service.Paths,"vscode-provision",jsonx.Object{"enableRemoteSsh":cfg["enableRemoteSshTelemetry"]})}()
+	}
+	targets=b.remoteTargets(ctx,ownerCtx,rt,targets,cfg)
+	eligible:=make([]target,0,len(targets))
 	renderers:=make([]target,0,4)
 	for _,t:=range targets {
-		if !t.ide && len(renderers)<4 {renderers=append(renderers,t)}
+		if t.swarm {continue}
+		if !t.ide && t.endpointID=="" && len(renderers)<4 {renderers=append(renderers,t)}
+		if !enabled && !t.vsCode {continue}
+		if t.vsCode && !t.frame && t.endpointID=="" && !rt.vsCode.hasExtension(t) {
+			hasChat:=false
+			for _,f:=range targets {
+				if f.frame && f.port==t.port && f.workbenchID==t.ID {hasChat=true;break}
+			}
+			if !hasChat {
+				if !rt.vsCode.cli {continue}
+				t.forceTopbar=true
+			}
+		}
+		eligible=append(eligible,t)
 	}
 	b.mu.Lock();b.renderers=renderers;b.mu.Unlock()
-	enabled:=cfg["enableWindowOverlay"]!=false
-	state.Targets,state.AliveCount=len(targets),0
-	if !enabled {
+	targets=eligible
+	state.Targets,state.AliveCount=len(eligible),0
+	if len(targets)==0 {
 		rt.dispose()
 		clear(rt.known)
-		state.SyncState="disabled"
 		rt.rpcMode=false
+		switch {
+		case !enabled:state.SyncState="disabled"
+		case stale:state.SyncState="stale-port"
+		case found:state.SyncState="waiting-window"
+		default:state.SyncState="port-missing"
+		}
 		b.warmCLI(ctx,rt)
 		return
 	}
-	switch {
-	case len(targets)>0:state.SyncState="pending"
-	case stale:state.SyncState="stale-port"
-	case found:state.SyncState="waiting-window"
-	default:state.SyncState="port-missing"
-	}
-	if len(targets)==0 {rt.rpcMode=false;b.warmCLI(ctx,rt);return}
+	state.SyncState="pending"
 	panel:=b.service.Paths.Panel
 	app,err:=b.service.Assets.Read(filepath.Join(panel,"app.js"));if err!=nil {return}
 	css,err:=b.service.Assets.Read(filepath.Join(panel,"styles.css"));if err!=nil {return}
-	mount:=jsonx.First(cfg["windowMountMode"],"dual")
 	prefs:=jsonx.Obj(cfg["modelContextWindows"])
 	if cfg["riskyFeaturesEnabled"]!=true || cfg["contextWindowRiskAccepted"]!=true || cfg["contextWindowMainEnabled"]==false {prefs=nil}
 	contextSig:=version+"|"+js(prefs)
@@ -252,20 +287,29 @@ func (b *Controller) poll(ctx,ownerCtx context.Context,rt *runtimeBridge,cfg set
 			break
 		}
 		known,ok:=rt.known[t.WS]
+		mount:=jsonx.First(cfg["windowMountMode"],"dual")
+		if t.vsCode {mount=jsonx.First(cfg["vsCodeMountMode"],"composer")}
+		if t.forceTopbar {mount="dual"}
+		endpoint:=jsonx.First(t.endpointID,"local")
+		conf:=jsonx.Object{"port":rt.port,"token":rt.token,"bundleVersion":version,"mountMode":mount,"hostRouteCascadeId":t.route,
+			"isIdeChatFrame":t.frame,"isVsCodeHost":t.vsCode,"forceTopbarMode":t.forceTopbar,
+			"endpointId":endpoint,"isRemoteEndpoint":t.endpointID!="","endpointLabel":t.endpointLabel}
 		route:=t.route
 		if t.ide && route=="" && (!ok || known.route!="") {
 			_ = eval(ctx,t,domRoute,false,&route)
 		}
+		conf["hostRouteCascadeId"]=route
 		probe:=`(() => {
 const o=window.__AGUsageMonitorOverlay,b=window.__AGUsageMonitorBridge;
 return {alive:!!o?.ensureAlive?.(false),version:String(o?.bundleVersion || ''),port:Number(b?.port || 0),
 route:String(b?.hostRouteCascadeId || ''),mode:String(o?.getMountMode?.() || ''),
+endpoint:String(b?.endpointId || 'local'),forceTopbar:!!b?.forceTopbarMode,vsCode:!!b?.isVsCodeHost,
 transport:String(b?.transportMode || 'http'),own:b?.token===`+js(rt.token)+`,
 batch:b?.token===`+js(rt.token)+` && Array.isArray(b?.rpcQueue) && b.rpcQueue.length ? b.rpcQueue.splice(0,8) : []};
 })()`
 		var snap struct {
-			Alive,Own bool
-			Version,Route,Mode,Transport string
+			Alive,Own,ForceTopbar,VsCode bool
+			Version,Route,Mode,Transport,Endpoint string
 			Port int
 			Batch []jsonx.Object
 		}
@@ -278,9 +322,7 @@ batch:b?.token===`+js(rt.token)+` && Array.isArray(b?.rpcQueue) && b.rpcQueue.le
 			}
 		}
 		if snap.Alive && snap.Version==version {
-			if !snap.Own || snap.Port!=rt.port || snap.Route!=route || snap.Mode!=mount {
-				conf:=jsonx.Object{"port":rt.port,"token":rt.token,"bundleVersion":version,"mountMode":mount,"hostRouteCascadeId":route,
-					"isIdeChatFrame":t.frame,"endpointId":"local","isRemoteEndpoint":false,"endpointLabel":""}
+			if !snap.Own || snap.Port!=rt.port || snap.Route!=route || snap.Mode!=mount || snap.Endpoint!=endpoint || snap.VsCode!=t.vsCode || snap.ForceTopbar!=t.forceTopbar {
 				expr:=`(() => {
 const o=window.__AGUsageMonitorOverlay;
 o.updateBridge?.(`+js(conf)+`);o.applyMountMode?.(`+js(mount)+`);o.syncHostRoute?.();return !!o.ensureAlive?.(false);
@@ -288,14 +330,13 @@ o.updateBridge?.(`+js(conf)+`);o.applyMountMode?.(`+js(mount)+`);o.syncHostRoute
 				if err:=eval(ctx,t,expr,false,&snap.Alive);err!=nil {continue}
 			}
 		} else {
-			conf:=jsonx.Object{"port":rt.port,"token":rt.token,"bundleVersion":version,"platform":platform,"mountMode":mount,"hostRouteCascadeId":route,
-				"isIdeChatFrame":t.frame,"endpointId":"local","isRemoteEndpoint":false,"endpointLabel":"","stylesCss":string(css)}
+			conf["platform"],conf["stylesCss"]=platform,string(css)
 			expr:=`window.__AGUsageMonitorOverlay?.dispose?.();
 window.__AGUsageMonitorBridge=`+js(conf)+";\n"+string(app)+"\n;Boolean(window.__AGUsageMonitorOverlay?.ensureAlive?.());"
 			if err:=eval(ctx,t,expr,false,&snap.Alive);err!=nil {continue}
 		}
 		if !snap.Alive {delete(rt.contextApplied,t.WS);continue}
-		if !rt.contextApplied[t.WS] && !t.ide {
+		if !rt.contextApplied[t.WS] && !t.ide && t.endpointID=="" {
 			rt.contextApplied[t.WS]=b.applyContextPrefs(ctx,t,rt.token,prefs)
 		}
 		t.route=route;next[t.WS]=t
@@ -307,10 +348,13 @@ window.__AGUsageMonitorBridge=`+js(conf)+";\n"+string(app)+"\n;Boolean(window.__
 			t,batch:=t,snap.Batch
 			go func(){
 				ctx,cancel:=context.WithTimeout(ownerCtx,125*time.Second);defer cancel()
-				out:=b.relay(ctx,rt,batch)
+				out:=b.relay(ctx,rt,endpoint,batch)
 				_ = eval(ctx,t,"window.__AGUsageMonitorOverlay?.deliverRpc?.("+js(out)+");",false,nil)
 			}()
 		}
+	}
+	for k,t:=range rt.known {
+		if _,ok:=next[k]; !ok {rt.disposeTarget(ctx,t)}
 	}
 	for k:=range rt.contextApplied {if _,ok:=next[k];!ok {delete(rt.contextApplied,k)}}
 	rt.known=next
@@ -336,6 +380,15 @@ func (b *Controller) warmCLI(ctx context.Context,rt *runtimeBridge) {
 func (rt *runtimeBridge) dispose() {
 	if len(rt.known)==0 {return}
 	ctx,cancel:=context.WithTimeout(context.Background(),1400*time.Millisecond);defer cancel()
+	var all sync.WaitGroup
+	for _,t:=range rt.known {
+		all.Add(1)
+		go func(){defer all.Done();rt.disposeTarget(ctx,t)}()
+	}
+	all.Wait()
+}
+
+func (rt *runtimeBridge) disposeTarget(ctx context.Context,t target) {
 	expr:=`(() => {
 if (window.__AGUsageMonitorBridge?.token===`+js(rt.token)+`) {
  const config=window.__AGUsageMonitorContextWindows;
@@ -344,12 +397,7 @@ if (window.__AGUsageMonitorBridge?.token===`+js(rt.token)+`) {
  delete window.__AGUsageMonitorBridge;
 }
 })()`
-	var all sync.WaitGroup
-	for _,t:=range rt.known {
-		all.Add(1)
-		go func(){defer all.Done();_ = eval(ctx,t,expr,false,nil)}()
-	}
-	all.Wait()
+	_ = eval(ctx,t,expr,false,nil)
 }
 
 func (b *Controller) applyContextPrefs(ctx context.Context,t target,bootID string,prefs jsonx.Object) bool {
@@ -371,7 +419,7 @@ func (b *Controller) applyContextPrefs(ctx context.Context,t target,bootID strin
 
 var relayClient=&http.Client{Transport:devTransport}
 
-func (b *Controller) relay(ctx context.Context,rt *runtimeBridge,batch []jsonx.Object) []jsonx.Object {
+func (b *Controller) relay(ctx context.Context,rt *runtimeBridge,endpoint string,batch []jsonx.Object) []jsonx.Object {
 	out:=make([]jsonx.Object,0,len(batch))
 	for _,v:=range batch[:min(8,len(batch))] {
 		id:=jsonx.Str(v["id"]);if id=="" {continue}
@@ -384,7 +432,7 @@ func (b *Controller) relay(ctx context.Context,rt *runtimeBridge,batch []jsonx.O
 			request,err:=http.NewRequestWithContext(ctx,method,"http://127.0.0.1:"+strconv.Itoa(rt.port)+path.RequestURI(),bytes.NewReader(body))
 			if err==nil {
 				request.Header.Set("X-Usage-Monitor-Token",rt.token)
-				request.Header.Set("X-Usage-Monitor-Endpoint","local")
+				request.Header.Set("X-Usage-Monitor-Endpoint",endpoint)
 				request.Header.Set("Content-Type","application/json")
 				res,err:=relayClient.Do(request)
 				if err==nil {

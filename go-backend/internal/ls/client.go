@@ -36,6 +36,7 @@ type endpoint struct { base,csrf string; pid int }
 type Client struct {
 	static endpoint
 	dirs []string
+	remote bool
 	normal, loopback *http.Client
 	mu sync.Mutex
 	state endpoint
@@ -64,12 +65,17 @@ func (c *Client) SetFallback(f func(context.Context,string,jsonx.Object)(jsonx.O
 	c.mu.Lock(); c.fallback=f; c.mu.Unlock()
 }
 
+func NewRemote(rpc func(context.Context,string,jsonx.Object)(jsonx.Object,error)) *Client {
+	return &Client{remote:true,fallback:rpc}
+}
+
 func (c *Client) Address() string {
 	c.mu.Lock(); defer c.mu.Unlock()
 	return jsonx.First(c.static.base,c.state.base)
 }
 
 func (c *Client) Call(ctx context.Context, method string, body jsonx.Object) (jsonx.Object,error) {
+	if c.remote {return c.fallback(ctx,method,body)}
 	if c.static.base=="test.invalid" {return nil,ErrOffline}
 	e:=c.resolve(ctx)
 	if e.base!="" {

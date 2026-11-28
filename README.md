@@ -30,6 +30,8 @@ English · [简体中文](README.zh-CN.md)
 
 ## Architecture & Performance
 
+The v1.5.7 panel includes Vietnamese and VND, the 12-column Bento layout, VS Code and Remote SSH integration, Swarm translations, a running-only session control, and an Off option for saved-account quota refresh.
+
 This fork replaces the always-on backend with a **single statically compiled pure-Go binary** (`bin/usage-monitor` / `bin/usage-monitor.exe`) built with `CGO_ENABLED=0` and pure-Go SQLite (`modernc.org/sqlite`), while keeping full compatibility with the existing on-disk SQLite ledger, JSON caches, and prebuilt panel UI (`defineComponent` + `domPatch` with Shadow DOM isolation):
 
 - **~86% Lower Resident Memory**: ~45 MB total across Sidecar + dormant MCP (`~33 MB` active Sidecar + `~11 MB` dormant MCP) vs ~322 MB before.

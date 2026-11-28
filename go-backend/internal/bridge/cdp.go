@@ -30,15 +30,18 @@ type target struct {
 	Parent string `json:"parentId"`
 	Opener string `json:"openerId"`
 	Type string `json:"type"`
+	Title string `json:"title"`
 	URL string `json:"url"`
 	WS string `json:"webSocketDebuggerUrl"`
 	port int
-	ide,frame bool
+	ide,frame,vsCode,swarm,forceTopbar bool
 	route string
+	workbenchID, endpointID, endpointLabel string
 }
 
 var routeID=regexp.MustCompile(`(?i)/c/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})([/?#]|$)`)
 var workbench=regexp.MustCompile(`(?i)^vscode-file://vscode-app/.+/workbench(\.esm|-jetski-agent)?\.html([?#]|$)`)
+var vsCodePath=regexp.MustCompile(`(?i)visual[\s-]+studio[\s-]+code|microsoft\s+vs\s+code|code\s*-?\s*insiders|/(code|code-insiders|vscode(-[a-z0-9._-]+)?)/resources/app/`)
 var devTransport=&http.Transport{DisableKeepAlives:true}
 var devHTTP=&http.Client{Transport:devTransport,Timeout:950*time.Millisecond,
 	CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
@@ -69,7 +72,7 @@ func debuggerFiles(p paths.Paths) []string {
 	}
 	var files []string
 	for _,dir:=range dirs {
-		for _,name:=range []string{"Antigravity","Antigravity IDE","antigravity","antigravity-ide"} {
+		for _,name:=range []string{"Antigravity","Antigravity IDE","antigravity","antigravity-ide","Code","Code - Insiders"} {
 			f:=filepath.Join(dir,name,"DevToolsActivePort")
 			if runtime.GOOS=="windows" {
 				if slices.ContainsFunc(files,func(v string)bool{return strings.EqualFold(v,f)}) {continue}
@@ -94,9 +97,11 @@ func targetsAt(ctx context.Context,port int) ([]target,error) {
 	if res.StatusCode!=200 {return nil,fmt.Errorf("DevTools HTTP %d",res.StatusCode)}
 	var all []target
 	if err:=json.NewDecoder(io.LimitReader(res.Body,1<<20)).Decode(&all);err!=nil {return nil,err}
-	var pages,frames []target
+	var pages,frames,swarm []target
 	for _,t:=range all {
 		if t.ID=="" {continue}
+		t.swarm=(t.Type=="iframe" || t.Type=="webview") && strings.HasPrefix(strings.ToLower(t.URL),"plugin://swarm--swarm_board-")
+		if t.swarm && t.WS=="" {t.WS="ws://127.0.0.1:"+strconv.Itoa(port)+"/devtools/page/"+url.PathEscape(t.ID)}
 		w,err:=url.Parse(t.WS)
 		if err!=nil || w.User!=nil || w.Scheme!="ws" || !web.Loopback(w.Hostname()) || w.Port()!=strconv.Itoa(port) || !strings.HasPrefix(w.Path,"/devtools/") {continue}
 		u,err:=url.Parse(t.URL)
@@ -104,6 +109,9 @@ func targetsAt(ctx context.Context,port int) ([]target,error) {
 		local:=(u.Scheme=="http" || u.Scheme=="https") && u.Port()!="" && web.Loopback(u.Hostname())
 		t.port=port
 		t.route=fromURL(t.URL)
+		t.vsCode=strings.EqualFold(u.Query().Get("extensionVariant"),"vs-code") ||
+			!strings.Contains(strings.ToLower(u.Path),"antigravity") && vsCodePath.MatchString(u.Path)
+		if t.swarm {swarm=append(swarm,t);continue}
 		switch t.Type {
 		case "page":
 			t.ide=workbench.MatchString(t.URL)
@@ -118,13 +126,14 @@ func targetsAt(ctx context.Context,port int) ([]target,error) {
 	for _,t:=range pages {if t.ide {ideCount++}}
 	for i,p:=range pages {
 		if !p.ide {continue}
-		for _,f:=range frames {
+		for j,f:=range frames {
 			if f.Parent==p.ID || f.Opener==p.ID || ideCount==1 && f.Parent=="" && f.Opener=="" {
-				if f.route!="" {pages[i].route=f.route;break}
+				frames[j].workbenchID,frames[j].vsCode=p.ID,f.vsCode||p.vsCode
+				if f.route!="" && pages[i].route=="" {pages[i].route=f.route}
 			}
 		}
 	}
-	return append(pages,frames...),nil
+	return append(append(pages,frames...),swarm...),nil
 }
 
 func eval(ctx context.Context, t target, expr string, wait bool, out any) error {
