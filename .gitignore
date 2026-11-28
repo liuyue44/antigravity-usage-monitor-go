@@ -2,6 +2,7 @@
 node_modules/
 plan/
 /dist/
+/bin/
 usage-monitor.zip
 *.log
 *.dpapi

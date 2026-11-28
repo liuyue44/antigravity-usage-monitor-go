@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "host": {
-      "command": "node",
+      "command": "bin/usage-monitor.exe",
       "args": [
-        "${PLUGIN_ROOT}/sidecars/panel/mcp-entry.mjs"
+        "serve-mcp"
       ],
       "env": {
         "USAGE_MONITOR_PLUGIN_DATA": "${PLUGIN_DATA}"

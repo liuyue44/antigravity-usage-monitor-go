@@ -1,6 +1,6 @@
 {
-  "command": "node",
-  "args": ["main.mjs"],
+  "command": "../../bin/usage-monitor.exe",
+  "args": ["serve-sidecar"],
   "restart_policy": "always",
   "display_name": "Usage Monitor",
   "description": "Monitor live generation speed, TTFT, context window usage, quota pools, and historical consumption.",
