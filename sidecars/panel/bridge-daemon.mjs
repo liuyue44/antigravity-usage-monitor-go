@@ -14,47 +14,120 @@ import { fileURLToPath } from 'node:url';
 
 export async function startBridgeDaemon() {
   const [
-    { bootWindowBridgeRuntime, startConfiguredStandalone },
+    { bootBundleVersion, bootWindowBridgeRuntime, setStandalonePortListener },
+    { computeRuntimeCodeVersion, loadSettings, normalizeStandalonePort },
+    { createStandaloneWebServer, parseStandaloneCliArgs },
     { stopLocalBackgroundCacheRebuild },
-    { flushAccountQuotaHistoryNow },
-    { flushQuotaReservationNow },
-    { flushAllEndpointCachesNow },
   ] = await Promise.all([
     import('./backend/api-actions.mjs'),
+    import('./backend/config.mjs'),
+    import('./backend/standalone-server.mjs'),
     import('./backend/local-scanner.mjs'),
-    import('./backend/account-quota-history.mjs'),
-    import('./backend/quota-reservation.mjs'),
-    import('./backend/endpoint-registry.mjs'),
   ]);
 
   let shuttingDown = false;
   let sawShutdownDispose = false;
   let stdinBuf = '';
+  let standaloneController = null;
+  let activeStandalonePort = 0;
+  let reconcileChain = Promise.resolve();
+
+  const envArgs = parseStandaloneCliArgs([], process.env, { defaultPort: 0 });
+  const envPinnedPort = envArgs.portExplicit ? normalizeStandalonePort(envArgs.port) : null;
+
   const triggerRestart = () => {
     void shutdown({ disposeWindows: false, exitCode: 0 });
   };
+
   const controller = bootWindowBridgeRuntime({
     allowDynamicLs: true,
     onRestart: triggerRestart,
-    hostRole: 'daemon',
   });
-  const stopStandalone = startConfiguredStandalone(triggerRestart);
+
+  const driftWatchTimer = setInterval(() => {
+    if (shuttingDown) return;
+    try {
+      const diskVersion = String(computeRuntimeCodeVersion() || '');
+      if (bootBundleVersion && diskVersion && diskVersion !== String(bootBundleVersion)) {
+        triggerRestart();
+      }
+    } catch {
+      // 忽略文件覆盖期间瞬态 stat 异常
+    }
+  }, 3000);
+  driftWatchTimer.unref?.();
+
+  function resolveDesiredStandalonePort(settingsOverride = null) {
+    if (envPinnedPort !== null) {
+      return envPinnedPort;
+    }
+    const settings = settingsOverride || loadSettings();
+    return normalizeStandalonePort(settings?.standalonePort);
+  }
+
+  function scheduleStandaloneReconcile(targetPort) {
+    reconcileChain = reconcileChain
+      .then(async () => {
+        if (shuttingDown) return;
+        const nextPort = normalizeStandalonePort(targetPort);
+        if (nextPort === activeStandalonePort && standaloneController) {
+          return;
+        }
+        if (standaloneController) {
+          const prev = standaloneController;
+          standaloneController = null;
+          activeStandalonePort = 0;
+          await prev.stop().catch(() => {});
+        }
+        if (nextPort <= 0 || shuttingDown) {
+          return;
+        }
+        try {
+          const srv = createStandaloneWebServer({
+            host: envArgs.host,
+            port: nextPort,
+            token: envArgs.token,
+            onRestart: triggerRestart,
+            skipStartupDiscovery: true,
+          });
+          const status = await srv.start();
+          standaloneController = srv;
+          activeStandalonePort = nextPort;
+          console.error(`[usage-monitor] Auto-hosted standalone Web UI at ${status.url}`);
+        } catch (err) {
+          if (err?.code === 'EADDRINUSE') {
+            console.error(
+              `[usage-monitor] Standalone port ${nextPort} already in use; keeping existing listener.`
+            );
+          } else {
+            console.error(`[usage-monitor] Auto-hosted standalone server skipped: ${err.message}`);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  setStandalonePortListener((updatedPort) => {
+    if (envPinnedPort === null) {
+      scheduleStandaloneReconcile(updatedPort);
+    }
+  });
+  scheduleStandaloneReconcile(resolveDesiredStandalonePort());
 
   async function shutdown({ disposeWindows = false, exitCode = 0 } = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(driftWatchTimer);
+    setStandalonePortListener(null);
     const forceTimer = setTimeout(() => {
       process.exit(exitCode);
     }, 1500);
     forceTimer.unref?.();
     try {
       await stopLocalBackgroundCacheRebuild().catch(() => {});
-      flushAccountQuotaHistoryNow();
-      flushQuotaReservationNow();
-      flushAllEndpointCachesNow();
       await Promise.allSettled([
         controller?.stop?.({ disposeWindows }),
-        stopStandalone(),
+        standaloneController?.stop?.(),
       ]);
     } catch {
       // 忽略退出清理异常
@@ -70,6 +143,8 @@ export async function startBridgeDaemon() {
     if (stdinBuf.includes('SHUTDOWN_DISPOSE')) {
       sawShutdownDispose = true;
       void shutdown({ disposeWindows: true, exitCode: 0 });
+    } else if (stdinBuf.includes('SHUTDOWN_STANDBY')) {
+      void shutdown({ disposeWindows: false, exitCode: 0 });
     } else if (stdinBuf.length > 4096) {
       stdinBuf = stdinBuf.slice(-1024);
     }

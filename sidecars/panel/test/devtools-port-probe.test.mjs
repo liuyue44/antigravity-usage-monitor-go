@@ -710,12 +710,8 @@ test('Adversarial audit regressions: HTTP_404 non-CDP negative caching, dual-hos
     fs.writeFileSync(deskOnlyIdeArgv, origArgv, 'utf8');
     const prevUp = process.env.USERPROFILE;
     const prevHm = process.env.HOME;
-    const prevLocalAppData = process.env.LOCALAPPDATA;
-    const prevAppData = process.env.APPDATA;
     process.env.USERPROFILE = deskOnlyHome;
     process.env.HOME = deskOnlyHome;
-    process.env.LOCALAPPDATA = deskOnlyHome;
-    process.env.APPDATA = deskOnlyHome;
     try {
       await executeBridgeRelaunchAction({ product: 'desktop' });
       assert.equal(
@@ -728,10 +724,6 @@ test('Adversarial audit regressions: HTTP_404 non-CDP negative caching, dual-hos
       else process.env.USERPROFILE = prevUp;
       if (prevHm === undefined) delete process.env.HOME;
       else process.env.HOME = prevHm;
-      if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = prevLocalAppData;
-      if (prevAppData === undefined) delete process.env.APPDATA;
-      else process.env.APPDATA = prevAppData;
     }
   } finally {
     await Promise.all([

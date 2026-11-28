@@ -5,15 +5,32 @@
  */
 
 import { existsSync, readFileSync, promises as fsPromises } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BRIDGE_LEASE_TTL_MS } from './bridge-lease.mjs';
-import { DATA_DIR } from './runtime-paths.mjs';
 import { normalizeHostThemeSnapshot } from '../shared/host-theme.mjs';
 
 function resolveHttpHelperPanelDir() {
   const modDir = dirname(fileURLToPath(import.meta.url));
   return /[\\/]backend$/i.test(modDir) ? dirname(modDir) : modDir;
+}
+
+function resolveHttpHelperDataDir() {
+  const explicitDataDir = String(process?.env?.USAGE_MONITOR_DATA_DIR || '').trim();
+  if (explicitDataDir) return explicitDataDir;
+  if (process?.env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    return process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  }
+  const geminiBase = String(process?.env?.ANTIGRAVITY_GEMINI_DIR || '').trim() || join(homedir(), '.gemini');
+  const candidates = [
+    join(geminiBase, 'antigravity', 'sidecar_data', 'usage-monitor', 'panel', 'data'),
+    join(geminiBase, 'antigravity', 'sidecar_data', 'usage-monitor', 'data'),
+    join(geminiBase, 'antigravity-cli', 'sidecar_data', 'usage-monitor', 'panel', 'data'),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(dir)) return dir;
+  }
+  return '';
 }
 
 /**
@@ -26,7 +43,7 @@ export function readCachedHostThemeSnapshotSync({
   dataDir = '',
   nowMs = Date.now(),
 } = {}) {
-  const baseDir = String(dataDir || '').trim() || DATA_DIR;
+  const baseDir = String(dataDir || '').trim() || resolveHttpHelperDataDir();
   if (!baseDir) return null;
 
   try {
@@ -34,7 +51,7 @@ export function readCachedHostThemeSnapshotSync({
     if (existsSync(leasePath)) {
       const lease = JSON.parse(readFileSync(leasePath, 'utf8'));
       const updatedAtMs = Number(lease?.updatedAtMs || 0);
-      if (updatedAtMs > 0 && nowMs - updatedAtMs >= -5000 && nowMs - updatedAtMs <= BRIDGE_LEASE_TTL_MS) {
+      if (updatedAtMs > 0 && nowMs - updatedAtMs >= -5000 && nowMs - updatedAtMs <= 45_000) {
         const leaseTheme = normalizeHostThemeSnapshot(lease?.hostTheme);
         if (leaseTheme) return leaseTheme;
       }
@@ -78,25 +95,6 @@ export const readLocalAsync = async (relPath) => {
   }
   return readFileSync(fullPath, 'utf8');
 };
-
-// Keep the HTTP copy in the serving isolate; CDP injection uses the uncached reader.
-const cachedPanelAssets = new Map();
-
-export async function readCachedPanelAsset(relPath) {
-  if (typeof fsPromises === 'undefined') return readLocalAsync(relPath);
-  const fullPath = join(resolveHttpHelperPanelDir(), relPath);
-  const { mtimeMs, size } = await fsPromises.stat(fullPath);
-  const cached = cachedPanelAssets.get(fullPath);
-  if (cached?.mtimeMs === mtimeMs && cached.size === size) return cached.content;
-  const content = fsPromises.readFile(fullPath, 'utf8');
-  cachedPanelAssets.set(fullPath, { mtimeMs, size, content });
-  try {
-    return await content;
-  } catch (err) {
-    if (cachedPanelAssets.get(fullPath)?.content === content) cachedPanelAssets.delete(fullPath);
-    throw err;
-  }
-}
 
 /**
  * 校验请求是否来自本机回环同端口地址 (`127.0.0.1` / `localhost` / `[::1]`) 或受信 Webview Origin，

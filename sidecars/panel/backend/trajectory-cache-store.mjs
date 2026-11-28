@@ -53,6 +53,16 @@ function tcsDefineHiddenProp(obj, key, value) {
   });
 }
 
+// Process-wide monotonic sequence so _accountingRev never collides across distinct
+// createTrajectoryCacheStore instances (e.g., pruned & re-registered remote endpoints).
+let nextGlobalAccountingRevSeq = 0;
+
+function tcsAssignNextAccountingRev(entry) {
+  if (!entry || typeof entry !== 'object') return;
+  nextGlobalAccountingRevSeq += 1;
+  tcsDefineHiddenProp(entry, '_accountingRev', nextGlobalAccountingRevSeq);
+}
+
 function tcsAttachEntryStepFlags(entry, flags) {
   if (!entry || typeof entry !== 'object') return;
   const resolved = flags || entry._stepFlags || computePrecomputedStepFlags(entry.steps);
@@ -220,6 +230,7 @@ export function createTrajectoryCacheStore({
     entry.steps = slimSteps;
     tcsDefineHiddenProp(entry, '_coldSteps', true);
     tcsDefineHiddenProp(entry, '_stepFlags', flags);
+    sqliteLedger.releasePersistedStepSigs?.(lower);
     hotLru.delete(lower);
     return true;
   }
@@ -239,6 +250,7 @@ export function createTrajectoryCacheStore({
     for (const key of Object.keys(cacheObj)) {
       const lower = key.toLowerCase();
       byLower.set(lower, key);
+      tcsAssignNextAccountingRev(cacheObj[key]);
       if (markCold) {
         finalizeColdEntryInPlace(cacheObj[key]);
       }
@@ -265,6 +277,7 @@ export function createTrajectoryCacheStore({
     loadedOnce = true;
     for (const key of Object.keys(cacheObj)) {
       byLower.set(key.toLowerCase(), key);
+      tcsAssignNextAccountingRev(cacheObj[key]);
     }
     if (hydrated.migrated) {
       state.needsSave = true;
@@ -311,6 +324,7 @@ export function createTrajectoryCacheStore({
         if (prevCanon && prevCanon !== cascadeId) {
           delete cacheObj[prevCanon];
         }
+        tcsAssignNextAccountingRev(entry);
         finalizeColdEntryInPlace(entry);
         cacheObj[cascadeId] = entry;
         byLower.set(lowerId, cascadeId);
@@ -340,7 +354,7 @@ export function createTrajectoryCacheStore({
   }
 
   function flushTrajectoryCacheNow() {
-    if (!loadedOnce) return true;
+    ensureLoaded();
     cancelFlushTimer();
 
     if (useSqlite && sqliteLedger) {
@@ -382,7 +396,6 @@ export function createTrajectoryCacheStore({
       state.needsSave = false;
       return true;
     }
-    if (!state.needsSave) return true;
     const ok = doWriteJson(cacheFilePath, cacheObj);
     state.needsSave = !ok;
     if (ok) {
@@ -398,10 +411,6 @@ export function createTrajectoryCacheStore({
     if (!useSqlite && !cacheFilePath) {
       state.needsSave = false;
       return;
-    }
-    if (!useSqlite) {
-      ensureLoaded();
-      state.needsSave = true;
     }
     if (shouldBypassThrottleFn(allowThrottleInTest) || typeof setTimeout !== 'function') {
       flushTrajectoryCacheNow();
@@ -606,6 +615,7 @@ export function createTrajectoryCacheStore({
       ensureLoaded();
       const lower = String(cascadeId || '').toLowerCase();
       const prevCanon = lower ? byLower.get(lower) : undefined;
+      const prevEntry = prevCanon ? cacheObj[prevCanon] : cacheObj[cascadeId];
       if (
         prevCanon &&
         prevCanon !== cascadeId &&
@@ -617,6 +627,11 @@ export function createTrajectoryCacheStore({
         const isStillCold = Boolean(entry.steps?._isColdSlimSteps === true);
         tcsDefineHiddenProp(entry, '_coldSteps', isStillCold);
         tcsAttachEntryStepFlags(entry, entry._stepFlags || null);
+        if (prevEntry && prevEntry.steps === entry.steps && prevEntry._accountingRev > 0) {
+          tcsDefineHiddenProp(entry, '_accountingRev', prevEntry._accountingRev);
+        } else {
+          tcsAssignNextAccountingRev(entry);
+        }
         if (useSqlite && lower) {
           dirtyRemovals.delete(lower);
           dirtyUpserts.add(lower);
@@ -626,7 +641,6 @@ export function createTrajectoryCacheStore({
         }
       }
       cacheObj[cascadeId] = entry;
-      state.needsSave = true;
       if (lower) {
         byLower.set(lower, String(cascadeId));
       }
@@ -635,8 +649,6 @@ export function createTrajectoryCacheStore({
       ensureLoaded();
       const lower = String(cascadeId || '').toLowerCase();
       const canon = lower ? byLower.get(lower) : undefined;
-      if (!Object.hasOwn(cacheObj, canon || cascadeId)) return;
-      state.needsSave = true;
       if (canon && Object.prototype.hasOwnProperty.call(cacheObj, canon)) {
         delete cacheObj[canon];
       }
@@ -651,6 +663,7 @@ export function createTrajectoryCacheStore({
       }
     },
     hasPendingTrajectoryCacheSave() {
+      ensureLoaded();
       return state.needsSave;
     },
     /**
@@ -731,6 +744,7 @@ export function createTrajectoryCacheStore({
           if (preFlags) {
             tcsDefineHiddenProp(nextEntry, '_stepFlags', preFlags);
           }
+          tcsAssignNextAccountingRev(nextEntry);
           cacheObj[canon] = nextEntry;
           dirtyUpserts.delete(lower);
           memConvsChanged += 1;
@@ -878,6 +892,7 @@ export function createTrajectoryCacheStore({
           if (preFlags) {
             tcsDefineHiddenProp(nextEntry, '_stepFlags', preFlags);
           }
+          tcsAssignNextAccountingRev(nextEntry);
           cacheObj[toCascadeId] = nextEntry;
           byLower.set(toLower, toCascadeId);
           dirtyRemovals.delete(toLower);

@@ -9,7 +9,6 @@
  * 5. 调用 `aggregateMultiWindowUsage` 完成全量多窗口聚合，并组装精简的前端遥测 JSON。
  */
 
-import { existsSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { LOCAL_ENDPOINT_ID } from '../shared/window-bridge-protocol.mjs';
 import { scaleBucketsExact } from '../shared/telemetry-display-rules.mjs';
@@ -23,7 +22,6 @@ import {
 } from '../trajectory-metrics.mjs';
 import {
   CLI_STATUS_SNAPSHOT_FILE,
-  loadJson,
   computeRuntimeCodeVersion,
   inFlightRequests,
   loadSettings,
@@ -55,6 +53,7 @@ import { getCloudStatus, getPricingPhaseEpoch, pricingCatalogRevision } from './
 import { getFxStatus } from './fx-rates.mjs';
 import { buildOfficialQuotaPools } from './quota-pools.mjs';
 import { recordAccountQuotaSnapshot } from './account-quota-history.mjs';
+import { refreshSafetyMonitorTelemetry } from './safety-monitor-scanner.mjs';
 import { updatePoolQuotaReservationEstimates } from './quota-reservation.mjs';
 import { getDefaultCloudCodeProxyStatus } from './cloudcode-proxy.mjs';
 import { getEffectiveHostTheme } from './host-theme-store.mjs';
@@ -71,8 +70,9 @@ import {
 } from './usage-aggregator.mjs';
 
 const MAX_RECENT_QUICK_STATS = 30;
-const MAX_CONVERSATION_ASSEMBLY_CACHE = 3;
-const MAX_TELEMETRY_SNAPSHOT_ENDPOINTS = 3;
+const MAX_CONVERSATION_ASSEMBLY_CACHE = 4;
+const MAX_CONVERSATION_ASSEMBLY_TOTAL_STEPS = 4000;
+const MAX_TELEMETRY_SNAPSHOT_ENDPOINTS = 8;
 const POOL_PRIORITY_ORDER = ['Gemini', 'Argon', 'Carbon', 'Claude & GPT'];
 const inFlightTelemetrySources = new Map();
 const trajectoryModelFacts = new WeakMap();
@@ -987,7 +987,6 @@ async function readTelemetrySources(
       ? localSummaries.summariesObj
       : allTrajRes?.trajectorySummaries || {},
     summariesFromLocalDb: localSummaries.available,
-    localSummaryIndex: localSummaries.byId,
     summariesAvailable: Boolean(localSummaries.available || allTrajRes?.trajectorySummaries),
     sideQuestionParents: localSummaries.available ? localSummaries.sideQuestionParents : {},
     currentAccountName: accountScope,
@@ -1168,6 +1167,10 @@ function buildActiveConversationAssembly({
     }
   }
 
+  const taskStepsMetaSig = (ts) =>
+    ts && Number(ts.total) > 0
+      ? `${ts.done}/${ts.total}:${ts.inProgress || 0}:${ts.failed || 0}:${ts.skipped || 0}:${ts.currentTitle || ''}:${(ts.items || []).map((x) => `${x.status}:${x.title}`).join('|')}`
+      : '';
   const assemblyMetaSig = JSON.stringify([
     activeCascadeId || '',
     activeConvSummary?.title || '',
@@ -1176,6 +1179,7 @@ function buildActiveConversationAssembly({
     activeConvSummary?.lastModifiedMs || activeEntry?.lastModifiedMs || 0,
     activeConvSummary?.liveActivity?.signature || '',
     activeConvSummary?.liveActivity?.startedAtMs || 0,
+    taskStepsMetaSig(activeConvSummary?.liveActivity?.taskSteps),
     activeEntry?.lastKnownStaticContext || null,
     subagentSummaries.map((subSum, idx) => {
       const subEntry = subEntries[idx];
@@ -1193,6 +1197,7 @@ function buildActiveConversationAssembly({
         subSum.lastModifiedMs || subEntry?.lastModifiedMs || 0,
         subSum.liveActivity?.signature || '',
         subSum.liveActivity?.startedAtMs || 0,
+        taskStepsMetaSig(subSum.liveActivity?.taskSteps),
         subEntry?.lastKnownStaticContext || null,
         subSpec?.role || '',
         subSpec?.typeName || '',
@@ -1627,11 +1632,9 @@ function buildActiveConversationAssembly({
     latestFamilyStep,
   };
 
-  if (
-    !conversationAssemblyCache.has(cacheKey) &&
-    conversationAssemblyCache.size >= MAX_CONVERSATION_ASSEMBLY_CACHE
-  ) {
-    conversationAssemblyCache.delete(conversationAssemblyCache.keys().next().value);
+  let assemblyStepBudget = Array.isArray(activeSteps) ? activeSteps.length : 0;
+  for (const subSteps of subRawStepsList) {
+    if (Array.isArray(subSteps)) assemblyStepBudget += subSteps.length;
   }
   conversationAssemblyCache.delete(cacheKey);
   conversationAssemblyCache.set(cacheKey, {
@@ -1642,8 +1645,24 @@ function buildActiveConversationAssembly({
     phaseEpoch: modelInputs.phaseEpoch,
     dynamicModelMap: modelInputs.dynamicModelMap,
     fallbackUpstreams: snapshotFallbackUpstreams(combinedFallbackKeys, knownUpstreamByModelKey),
+    stepBudget: assemblyStepBudget,
     result,
   });
+  let totalAssemblySteps = 0;
+  for (const rec of conversationAssemblyCache.values()) {
+    totalAssemblySteps += Number(rec?.stepBudget || 0);
+  }
+  while (
+    conversationAssemblyCache.size > MAX_CONVERSATION_ASSEMBLY_CACHE ||
+    (conversationAssemblyCache.size > 1 &&
+      totalAssemblySteps > MAX_CONVERSATION_ASSEMBLY_TOTAL_STEPS)
+  ) {
+    const oldestKey = conversationAssemblyCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = conversationAssemblyCache.get(oldestKey);
+    conversationAssemblyCache.delete(oldestKey);
+    totalAssemblySteps -= Number(evicted?.stepBudget || 0);
+  }
 
   return result;
 }
@@ -1745,10 +1764,14 @@ function buildActivePoolAndWeeklyQuotas({
     remainingPct: activeLive5h?.remainingPct ?? null,
     remainingIntPct: activeLive5h?.remainingIntPct ?? null,
     usedPct: activeLive5h?.usedPct ?? null,
+    externalUsedPct: 0,
+    safetyReviewUsedPct: 0,
     resetTime: activeLive5h?.resetTime || null,
     weeklyRemainingPct: activeLiveWeekly?.remainingPct ?? null,
     weeklyRemainingIntPct: activeLiveWeekly?.remainingIntPct ?? null,
     weeklyUsedPct: activeLiveWeekly?.usedPct ?? null,
+    weeklyExternalUsedPct: 0,
+    weeklySafetyReviewUsedPct: 0,
     weeklyResetTime: activeLiveWeekly?.resetTime || null,
     cycle5h: createEmptyCycleSummary(),
     cycleWeekly: createEmptyCycleSummary(),
@@ -1987,83 +2010,50 @@ export async function buildTelemetryPayloadInternal(
     poolObj.cycleWeekly = pStats?.cycleWeekly || createEmptyCycleSummary();
   }
 
-  if (settings.experimentalQuotaReservation !== false) {
-    const runningPoolKeys = new Set();
-    let hasUnknownRunningPool = false;
-    for (const rootConv of conversations) {
-      const isMainRunning = rootConv?.status === 'CASCADE_RUN_STATUS_RUNNING';
-      const rawSubs = Array.isArray(rootConv?.subagents) ? rootConv.subagents : [];
-      const runningSubs = rawSubs.filter((s) => s?.status === 'CASCADE_RUN_STATUS_RUNNING');
-      if (!isMainRunning && runningSubs.length === 0) continue;
+  const runningPoolKeys = new Set();
+  let hasUnknownRunningPool = false;
+  for (const rootConv of conversations) {
+    const isMainRunning = rootConv?.status === 'CASCADE_RUN_STATUS_RUNNING';
+    const rawSubs = Array.isArray(rootConv?.subagents) ? rootConv.subagents : [];
+    const runningSubs = rawSubs.filter((s) => s?.status === 'CASCADE_RUN_STATUS_RUNNING');
+    if (!isMainRunning && runningSubs.length === 0) continue;
 
-      const recordRunningPool = (cid) => {
-        const entry = findTrajectoryCacheEntry(cid, cacheStore);
-        const steps = Array.isArray(entry?.steps) ? entry.steps : [];
-        const lastStep = steps.length > 0 ? steps[steps.length - 1] : null;
-        if (!lastStep) {
-          hasUnknownRunningPool = true;
-          return;
-        }
-        const mInfo = resolveStepModel(lastStep);
-        const { activePoolKey: pKey } = resolveActivePoolKeyFromStep(
-          {
-            modelKey: lastStep.modelKey || mInfo.modelId || 'unknown',
-            family: mInfo.family,
-            modelLabel: mInfo.label,
-            modelShort: mInfo.shortName,
-            modelUpstream: mInfo.modelId,
-          },
-          quotaPoolsMap
-        );
-        if (pKey && pKey !== 'Unknown') {
-          runningPoolKeys.add(pKey);
-        } else {
-          hasUnknownRunningPool = true;
-        }
-      };
-
-      if (isMainRunning) recordRunningPool(rootConv.cascadeId);
-      for (const sub of runningSubs) {
-        recordRunningPool(sub.cascadeId);
+    const recordRunningPool = (cid) => {
+      const entry = findTrajectoryCacheEntry(cid, cacheStore);
+      const steps = Array.isArray(entry?.steps) ? entry.steps : [];
+      const lastStep = steps.length > 0 ? steps[steps.length - 1] : null;
+      if (!lastStep) {
+        hasUnknownRunningPool = true;
+        return;
       }
+      const mInfo = resolveStepModel(lastStep);
+      const { activePoolKey: pKey } = resolveActivePoolKeyFromStep(
+        {
+          modelKey: lastStep.modelKey || mInfo.modelId || 'unknown',
+          family: mInfo.family,
+          modelLabel: mInfo.label,
+          modelShort: mInfo.shortName,
+          modelUpstream: mInfo.modelId,
+        },
+        quotaPoolsMap
+      );
+      if (pKey && pKey !== 'Unknown') {
+        runningPoolKeys.add(pKey);
+      } else {
+        hasUnknownRunningPool = true;
+      }
+    };
+
+    if (isMainRunning && !rootConv?.isBackgroundTaskOnly) recordRunningPool(rootConv.cascadeId);
+    for (const sub of runningSubs) {
+      recordRunningPool(sub.cascadeId);
     }
-
-    const localScanIncomplete = Boolean(
-      (!isRemote && getLocalCacheRebuildStatus()?.active) ||
-        (deferredCascadeIds instanceof Set && deferredCascadeIds.size > 0)
-    );
-
-    updatePoolQuotaReservationEstimates({
-      endpointId,
-      accountScope: accountScope || '',
-      quotaPoolsMap,
-      poolCycleStats,
-      runningPoolKeys,
-      hasUnknownRunningPool,
-      localScanIncomplete,
-      quotaFetchedAtMs: officialQuotaInfo?.fetchedAtMs || 0,
-      nowMs: Date.now(),
-    });
   }
 
-  // 6. 组装当前活跃配额池与每周限额视图数据
-  const { activePoolQuota, weeklyQuota } = buildActivePoolAndWeeklyQuotas({
-    activePoolKey,
-    activeLive5h,
-    activeLiveWeekly,
-    quotaPoolsMap,
-    isCustomWeeklyMode,
-    settings,
-    weekBucket,
-    quotaWeekBucket,
-    poolsWeeklySummary,
-  });
-
-  const g1CreditEntry = (userStatus?.userTier?.availableCredits || []).find(
-    (c) => c?.creditType === 'GOOGLE_ONE_AI'
+  const localScanIncomplete = Boolean(
+    (!isRemote && getLocalCacheRebuildStatus()?.active) ||
+      (deferredCascadeIds instanceof Set && deferredCascadeIds.size > 0)
   );
-  const realAiCredits = Number(g1CreditEntry?.creditAmount || 0);
-  const uiBundleVersion = computeRuntimeCodeVersion();
 
   const rawTierId = String(userStatus?.userTier?.id || '').trim();
   const rawTierName = String(userStatus?.userTier?.name || '').trim();
@@ -2098,15 +2088,67 @@ export async function buildTelemetryPayloadInternal(
     ? resolvedTierMultiplier ||
       (rawPlanName && !/^pro$/i.test(rawPlanName) ? rawPlanName : 'Ultra')
     : rawPlanName || inferredPlanFallback;
+  const hasExplicitPlanInfo = Boolean(rawTierId || rawTierName || rawPlanName);
+  const quotaPlanTier = !hasExplicitPlanInfo
+    ? ''
+    : isUltraTier
+      ? resolvedTierMultiplier
+        ? `ultra-${resolvedTierMultiplier}`
+        : 'ultra'
+      : /\bfree\b|standard/i.test(`${rawTierId} ${resolvedTierName} ${rawPlanName}`)
+        ? 'free'
+        : /\bpro\b/i.test(`${rawTierId} ${resolvedTierName} ${rawPlanName}`)
+          ? 'pro'
+          : String(rawTierId || resolvedPlanName || resolvedTierName)
+              .trim()
+              .toLowerCase()
+              .replace(/\s+/g, '-')
+              .slice(0, 32);
 
-  // 预计算近期会话与运行中会话的轻量缓存速览指标（零额外 RPC 开销）
+  const nowMs = Date.now();
+  const safetyMonitorSnapshot = !isRemote ? refreshSafetyMonitorTelemetry({ nowMs }) : null;
+
+  updatePoolQuotaReservationEstimates({
+    endpointId,
+    accountScope: accountScope || '',
+    planTier: quotaPlanTier,
+    quotaPoolsMap,
+    poolCycleStats,
+    runningPoolKeys,
+    hasUnknownRunningPool,
+    localScanIncomplete,
+    safetyMonitor: safetyMonitorSnapshot,
+    quotaFetchedAtMs: officialQuotaInfo?.fetchedAtMs || 0,
+    nowMs,
+  });
+
+  // 6. 组装当前活跃配额池与每周限额视图数据
+  const { activePoolQuota, weeklyQuota } = buildActivePoolAndWeeklyQuotas({
+    activePoolKey,
+    activeLive5h,
+    activeLiveWeekly,
+    quotaPoolsMap,
+    isCustomWeeklyMode,
+    settings,
+    weekBucket,
+    quotaWeekBucket,
+    poolsWeeklySummary,
+  });
+
+  const g1CreditEntry = (userStatus?.userTier?.availableCredits || []).find(
+    (c) => c?.creditType === 'GOOGLE_ONE_AI'
+  );
+  const realAiCredits = Number(g1CreditEntry?.creditAmount || 0);
+  const uiBundleVersion = computeRuntimeCodeVersion();
+
+  // 预计算近期会话与运行中会话的轻量缓存速览指标（零额外 RPC 与零 SQLite 冷会话水合开销）
   const quickStatsMemo = new Map();
   const getConversationQuickStats = (rootConv) => {
     const cidKey = String(rootConv?.cascadeId || '').toLowerCase();
     if (cidKey && quickStatsMemo.has(cidKey)) {
       return quickStatsMemo.get(cidKey);
     }
-    const rootEntry = findTrajectoryCacheEntry(rootConv?.cascadeId, cacheStore, { hydrate: true });
+    const rootEntry = findTrajectoryCacheEntry(rootConv?.cascadeId, cacheStore, { hydrate: false });
     const rootSteps = rootEntry?.steps || [];
     const rawSubs = Array.isArray(rootConv?.subagents) ? rootConv.subagents : [];
 
@@ -2146,9 +2188,30 @@ export async function buildTelemetryPayloadInternal(
 
     let contextUsedPct = null;
     if (lastRootStep) {
+      let quickLastStep = lastRootStep;
+      if (rootEntry?._coldSteps && !lastRootStep.maxContextBudgetTokens) {
+        let coldLimit = 0;
+        const limitsList = Array.isArray(rootEntry._stepFlags?.modelLimits)
+          ? rootEntry._stepFlags.modelLimits
+          : [];
+        for (let i = 0; i < limitsList.length; i += 1) {
+          const item = limitsList[i];
+          if (item && item[0] === lastRootStep.modelKey && Number(item[1]) > 0) {
+            coldLimit = Number(item[1]);
+            break;
+          }
+        }
+        if (coldLimit > 0) {
+          quickLastStep = {
+            ...lastRootStep,
+            maxContextBudgetTokens: coldLimit,
+            reportedContextLimitTokens: coldLimit,
+          };
+        }
+      }
       contextUsedPct = extractActiveContextTelemetry(
         rootSteps,
-        lastRootStep,
+        quickLastStep,
         0,
         0,
         rootEntry?.lastKnownStaticContext || null
@@ -2443,6 +2506,19 @@ export async function buildTelemetryPayloadInternal(
     hostTheme: getEffectiveHostTheme(),
     cloudCodeProxy: getDefaultCloudCodeProxyStatus(),
     cliStatusLine: getCliStatusLineRuntimeStatus(),
+    ...(safetyMonitorSnapshot?.hasActiveSources
+      ? {
+          safetyMonitor: {
+            scannedAtMs: safetyMonitorSnapshot.scannedAtMs,
+            sourceCount: safetyMonitorSnapshot.sourceCount,
+            window5h: safetyMonitorSnapshot.window5h,
+            window24h: safetyMonitorSnapshot.window24h,
+            lastHeavyEventAtMs: safetyMonitorSnapshot.lastHeavyEventAtMs,
+            lastFallbackAtMs: safetyMonitorSnapshot.lastFallbackAtMs,
+            alerts: safetyMonitorSnapshot.alerts,
+          },
+        }
+      : {}),
     settings,
     contextWindowModels: getContextWindowGroups(getContextWindowModels(clientConfigs, contextModelCatalog)).map((group) => {
       const latest = group.members.reduce((previous, id) => {
@@ -2570,7 +2646,14 @@ export async function buildTelemetryPayloadInternal(
       weeklyCostBudget: settings.weeklyCostBudget,
       catalogRevision: modelInputs.catalogRevision,
       phaseEpoch: modelInputs.phaseEpoch,
-      basePayload: finalPayload,
+      basePayload: {
+        endpoint: finalPayload.endpoint,
+        uiBundleVersion: finalPayload.uiBundleVersion,
+        account: finalPayload.account,
+        quotas: {
+          weeklyCapacityEstimate: finalPayload.quotas?.weeklyCapacityEstimate || null,
+        },
+      },
       deferredCascadeIds: deferredCascadeIds instanceof Set ? deferredCascadeIds : null,
       sessions: {
         conversations,
@@ -2596,9 +2679,12 @@ export async function buildTelemetryPayloadInternal(
       },
     });
 
-    if (!isRemote && lsRuntimeEndpoint.addr !== 'test.invalid' &&
-        settings.enableCliStatusLine !== false && finalPayload.cliStatusLine.configured) {
-      persistCliStatusSnapshot(finalPayload);
+    if (!isRemote && lsRuntimeEndpoint.addr !== 'test.invalid') {
+      try {
+        saveJson(CLI_STATUS_SNAPSHOT_FILE, buildCliStatusSnapshot(finalPayload, Date.now()));
+      } catch {
+        // 快照落盘属于旁路辅助能力，任何异常绝不阻断主遥测响应
+      }
     }
   }
 
@@ -3065,29 +3151,6 @@ export function buildCliStatusSnapshot(finalPayload, updatedAtMs = Date.now()) {
       ...(sessionAnomalyCount > 0 ? { sessionAnomalyCount } : {}),
     },
   };
-}
-
-let lastCliSnapshot;
-function cliSnapshotContent({ updatedAtMs, quotas, ...status }) {
-  if (!quotas?.meta) return { ...status, quotas };
-  const { fetchedAtMs, ...meta } = quotas.meta;
-  return { ...status, quotas: { ...quotas, meta } };
-}
-
-function persistCliStatusSnapshot(payload) {
-  lastCliSnapshot ??= loadJson(CLI_STATUS_SNAPSHOT_FILE, null) || {};
-  const now = Date.now();
-  const next = buildCliStatusSnapshot(payload, now);
-  const age = now - (lastCliSnapshot.updatedAtMs || 0);
-  const keepLive = next.runningCount > 0 && age >= 12_000;
-  const keepQuota = next.quotas?.meta?.hasOfficialData && !next.quotas.meta.isStale &&
-    age >= 3 * 3600_000;
-  if (!keepLive && !keepQuota &&
-      isDeepStrictEqual(cliSnapshotContent(lastCliSnapshot), cliSnapshotContent(next)) &&
-      existsSync(CLI_STATUS_SNAPSHOT_FILE)) {
-    return;
-  }
-  if (saveJson(CLI_STATUS_SNAPSHOT_FILE, next)) lastCliSnapshot = next;
 }
 
 /**

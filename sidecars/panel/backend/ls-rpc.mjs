@@ -235,7 +235,9 @@ async function callRemoteEndpointLsRpc(endpoint, method, body, timeoutMs) {
   const baseUrl = String(endpoint.baseUrl || endpoint.origin || '').trim().replace(/\/+$/, '');
   const csrfToken = String(endpoint.csrfToken || '').trim();
   const windowInvoker = getRemoteWindowRpcInvoker();
+  const tier1Only = endpoint.tier1Only === true;
   const hasTier2Targets =
+    !tier1Only &&
     typeof windowInvoker === 'function' &&
     (!(endpoint.targets instanceof Map) ||
       endpoint.targets.size === 0 ||
@@ -334,7 +336,7 @@ export async function callLsRpc(method, body = {}, timeoutMs = 5000, endpoint = 
     );
   } catch (netErr) {
     if (lsRuntimeEndpoint.addr !== 'test.invalid') {
-      const refreshed = await ensureLsEndpointDiscovered({ force: true, respectCooldown: true });
+      const refreshed = await ensureLsEndpointDiscovered({ force: true });
       if (
         refreshed &&
         (lsRuntimeEndpoint.addr !== prevAddr || lsRuntimeEndpoint.csrfToken !== prevToken)
@@ -355,7 +357,7 @@ export async function callLsRpc(method, body = {}, timeoutMs = 5000, endpoint = 
   }
 
   if (!res.ok && (res.status === 401 || res.status === 403) && lsRuntimeEndpoint.addr !== 'test.invalid') {
-    const refreshed = await ensureLsEndpointDiscovered({ force: true, respectCooldown: true });
+    const refreshed = await ensureLsEndpointDiscovered({ force: true });
     if (
       refreshed &&
       (lsRuntimeEndpoint.addr !== prevAddr || lsRuntimeEndpoint.csrfToken !== prevToken)

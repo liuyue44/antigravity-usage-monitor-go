@@ -1,6 +1,5 @@
 /**
- * @fileoverview Reactive lightweight i18n engine supporting 7 locales
- * (`zh-CN` / `zh-TW` / `en-US` / `ja-JP` / `ko-KR` / `de-DE` / `fr-FR` / `auto`).
+ * @fileoverview Reactive lightweight i18n engine driven by `SUPPORTED_LOCALES` + `auto`.
  */
 
 import { createReactiveStore } from '../core/reactive.js';
@@ -15,15 +14,17 @@ import { I18N_MESSAGES_JA_JP } from './ja-JP.js';
 import { I18N_MESSAGES_KO_KR } from './ko-KR.js';
 import { I18N_MESSAGES_DE_DE } from './de-DE.js';
 import { I18N_MESSAGES_FR_FR } from './fr-FR.js';
+import { I18N_MESSAGES_VI_VN } from './vi-VN.js';
 
 export const I18N_DICTIONARIES = Object.freeze({
-  get 'zh-CN'() { return I18N_MESSAGES_ZH_CN; },
-  get 'zh-TW'() { return I18N_MESSAGES_ZH_TW; },
-  get 'en-US'() { return I18N_MESSAGES_EN_US; },
-  get 'ja-JP'() { return I18N_MESSAGES_JA_JP; },
-  get 'ko-KR'() { return I18N_MESSAGES_KO_KR; },
-  get 'de-DE'() { return I18N_MESSAGES_DE_DE; },
-  get 'fr-FR'() { return I18N_MESSAGES_FR_FR; },
+  'zh-CN': I18N_MESSAGES_ZH_CN,
+  'zh-TW': I18N_MESSAGES_ZH_TW,
+  'en-US': I18N_MESSAGES_EN_US,
+  'vi-VN': I18N_MESSAGES_VI_VN,
+  'ja-JP': I18N_MESSAGES_JA_JP,
+  'ko-KR': I18N_MESSAGES_KO_KR,
+  'de-DE': I18N_MESSAGES_DE_DE,
+  'fr-FR': I18N_MESSAGES_FR_FR,
 });
 
 export function normalizeI18nLanguage(raw) {
@@ -101,8 +102,8 @@ export function tForLocale(rawLocale, key, vars = undefined) {
     typeof rawLocale === 'string' && rawLocale.trim()
       ? resolveLocaleFromLanguageTag(rawLocale, getEffectiveLocale())
       : getEffectiveLocale();
-  const template = I18N_DICTIONARIES[locale]?.[key] ??
-    I18N_DICTIONARIES['en-US'][key] ?? I18N_DICTIONARIES['zh-CN'][key] ?? key;
+  const dict = I18N_DICTIONARIES[locale] || I18N_MESSAGES_EN_US;
+  const template = dict[key] ?? I18N_MESSAGES_EN_US[key] ?? I18N_MESSAGES_ZH_CN[key] ?? key;
   if (!vars || typeof template !== 'string') return template;
   return template.replace(/\{(\w+)\}/g, (_, k) =>
     vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : ''

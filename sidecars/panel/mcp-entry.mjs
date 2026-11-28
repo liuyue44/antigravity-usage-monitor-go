@@ -4,7 +4,7 @@
  * 设计原因：
  * Antigravity IDE 默认关闭了 UI Sidecar 管理器 (`enable-sidecars = false`)，不会启动 `sidecar.json`。
  * 通过将本文件注册为插件内置的 0 工具 MCP Stdio 服务：
- * 1. 没有新鲜的 Sidecar 租约时，托管启动 `bridge-daemon.mjs` 将胶囊挂载至 IDE 顶栏；
+ * 1. `agy --hub` 启动或启用插件时会自动拉起本进程，从而托管启动 `bridge-daemon.mjs` 将胶囊挂载至 IDE 顶栏；
  * 2. `tools/list` 返回空数组 `[]`，不注入任何工具定义，消耗 0 个上下文 Token；
  * 3. 用户在 Customizations 中关闭插件开关或退出 IDE 时，`agy --hub` 关闭 `stdin`，
  *    本进程立即通知 `bridge-daemon.mjs` 卸载窗口顶栏组件并干净退出。
@@ -12,14 +12,122 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-import { BRIDGE_LEASE_FILE, hasFreshSidecarLease } from './backend/bridge-lease.mjs';
 
 const PANEL_DIR = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MANIFEST_PATH = join(dirname(dirname(PANEL_DIR)), 'plugin.json');
 const DAEMON_SCRIPT_PATH = join(PANEL_DIR, 'bridge-daemon.mjs');
+const MCP_LEASE_WATCH_INTERVAL_MS = 4000;
+const MCP_SIDECAR_LEASE_TTL_MS = 12_000;
+const MCP_YIELD_CONSECUTIVE_CHECKS = 3;
+
+function isLivePid(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function normalizeStandbyPort(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : 0;
+}
+
+function resolveLightweightDataDir(env = process.env, { existsSyncFn = existsSync, homeDir = homedir() } = {}) {
+  const explicitDataDir = String(env?.USAGE_MONITOR_DATA_DIR || '').trim();
+  if (explicitDataDir) return explicitDataDir;
+  if (env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    return String(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR).trim();
+  }
+  if (String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim() === 'test.invalid') {
+    return join(PANEL_DIR, '.data');
+  }
+  const geminiBase = String(env?.ANTIGRAVITY_GEMINI_DIR || '').trim() || join(homeDir, '.gemini');
+  const candidates = [
+    join(geminiBase, 'antigravity', 'sidecar_data', 'usage-monitor', 'panel', 'data'),
+    join(geminiBase, 'antigravity', 'sidecar_data', 'usage-monitor', 'data'),
+    join(geminiBase, 'antigravity-ide', 'sidecar_data', 'usage-monitor', 'panel', 'data'),
+    join(geminiBase, 'antigravity-cli', 'sidecar_data', 'usage-monitor', 'panel', 'data'),
+  ];
+  for (const dir of candidates) {
+    if (existsSyncFn(dir)) return dir;
+  }
+  return candidates[0];
+}
+
+function readJsonSilent(filePath, { existsSyncFn = existsSync, readFileSyncFn = readFileSync } = {}) {
+  try {
+    if (!filePath || !existsSyncFn(filePath)) return null;
+    return JSON.parse(readFileSyncFn(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 判断当前是否已有存活的 Desktop Sidecar 进程持有 `window-bridge-lease.json` 租约，
+ * 且未启用独立 Web 端口（`standalonePort`）。满足时无需额外维持一份约 60 MB 的空闲 `bridge-daemon.mjs` 进程，
+ * 仅由本轻量 MCP 进程周期守望，一旦 Sidecar 退出或用户启用独立端口即在数秒内拉起接管。
+ *
+ * @param {object} [options]
+ * @returns {boolean}
+ */
+export function shouldDeferDaemonToActiveSidecar({
+  env = process.env,
+  dataDir = '',
+  daemonPid = 0,
+  nowMs = Date.now(),
+  existsSyncFn = existsSync,
+  readFileSyncFn = readFileSync,
+  isPidAliveFn = isLivePid,
+} = {}) {
+  if (String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim() === 'test.invalid') {
+    return false;
+  }
+  if (normalizeStandbyPort(env?.USAGE_MONITOR_STANDALONE_PORT) > 0) {
+    return false;
+  }
+  const resolvedDir = dataDir || resolveLightweightDataDir(env, { existsSyncFn });
+  if (!resolvedDir) return false;
+
+  const settings = readJsonSilent(join(resolvedDir, 'settings.json'), {
+    existsSyncFn,
+    readFileSyncFn,
+  });
+  if (normalizeStandbyPort(settings?.standalonePort) > 0) {
+    return false;
+  }
+
+  const lease = readJsonSilent(join(resolvedDir, 'window-bridge-lease.json'), {
+    existsSyncFn,
+    readFileSyncFn,
+  });
+  if (!lease || typeof lease !== 'object') return false;
+  const leasePid = Number(lease.pid || 0);
+  if (
+    !Number.isInteger(leasePid) ||
+    leasePid <= 0 ||
+    leasePid === process.pid ||
+    (daemonPid > 0 && leasePid === daemonPid)
+  ) {
+    return false;
+  }
+  const ageMs = nowMs - Number(lease.updatedAtMs || 0);
+  if (!(ageMs >= 0 && ageMs < MCP_SIDECAR_LEASE_TTL_MS)) {
+    return false;
+  }
+  const peerRole = String(lease?.peers?.[String(leasePid)]?.role || '').trim();
+  if (peerRole !== 'sidecar') {
+    return false;
+  }
+  return Boolean(isPidAliveFn(leasePid));
+}
 
 const SUPPORTED_MCP_VERSIONS = new Set([
   '2025-11-25',
@@ -267,42 +375,94 @@ export async function shouldSkipDaemonForParentProcess(ppid = process.ppid, opti
   return cmdLines.some((cmd) => isOneShotCliParentCommand(cmd));
 }
 
+/**
+ * 为受管子进程 `bridge-daemon.mjs` 组装 Node 启动参数。
+ * 默认限制 V8 新生代半空间为 4 MB（双半区上限 8 MB），避免冷启动大查询把静息 `new_space` 长期撑在 32 MB；
+ * 若用户已通过 `NODE_OPTIONS` 显式指定 `--max-semi-space-size`，则尊重外部配置不覆盖。
+ *
+ * @param {string} [daemonScriptPath=DAEMON_SCRIPT_PATH]
+ * @param {NodeJS.ProcessEnv} [env=process.env]
+ * @returns {string[]}
+ */
+export function buildDaemonSpawnArgs(daemonScriptPath = DAEMON_SCRIPT_PATH, env = process.env) {
+  const nodeOptions = String(env?.NODE_OPTIONS || '');
+  if (/--max-semi-space-size(?:=|\s|$)/.test(nodeOptions)) {
+    return [daemonScriptPath];
+  }
+  return ['--max-semi-space-size=4', daemonScriptPath];
+}
+
 function startMcpHostSupervisor() {
   const serverVersion = readMcpServerVersion();
   let shuttingDown = false;
   let daemonChild = null;
   let respawnTimer = null;
-  let leaseWatchTimer;
-  let yieldedChild = null;
-  let yieldTimeout;
+  let leaseWatchTimer = null;
+  let daemonParkedForSidecar = false;
+  let consecutiveSidecarLeaderChecks = 0;
   let rapidCrashCount = 0;
   let lastSpawnMs = 0;
 
-  function reconcileDaemon() {
-    if (shuttingDown) return;
-    let sidecarActive = false;
+  function parkDaemonForSidecar() {
+    const child = daemonChild;
+    if (!child || daemonParkedForSidecar) return;
+    daemonParkedForSidecar = true;
+    consecutiveSidecarLeaderChecks = 0;
+    if (respawnTimer) {
+      clearTimeout(respawnTimer);
+      respawnTimer = null;
+    }
     try {
-      sidecarActive = hasFreshSidecarLease(JSON.parse(readFileSync(BRIDGE_LEASE_FILE, 'utf8')));
+      child.stdin?.write('SHUTDOWN_STANDBY\n');
+      child.stdin?.end();
     } catch {
-      // The lease may not exist yet or may be replaced between reads.
-    }
-    if (sidecarActive) {
-      const child = daemonChild;
-      if (child && child !== yieldedChild) {
-        yieldedChild = child;
-        child.stdin.end();
-        yieldTimeout = setTimeout(() => child.kill(), 1800);
-        yieldTimeout.unref?.();
+      try {
+        child.kill();
+      } catch {
+        // 忽略异常
       }
-    } else if (!daemonChild && !respawnTimer) {
-      spawnDaemon();
     }
+  }
+
+  function startLeaseWatcher() {
+    if (
+      leaseWatchTimer ||
+      shuttingDown ||
+      String(process.env?.ANTIGRAVITY_LS_ADDRESS || '').trim() === 'test.invalid'
+    ) {
+      return;
+    }
+    leaseWatchTimer = setInterval(() => {
+      if (shuttingDown) return;
+      const shouldDefer = shouldDeferDaemonToActiveSidecar({
+        daemonPid: daemonChild?.pid || 0,
+      });
+      if (!daemonChild) {
+        consecutiveSidecarLeaderChecks = 0;
+        if (!shouldDefer && !respawnTimer) {
+          daemonParkedForSidecar = false;
+          spawnDaemon();
+        }
+        return;
+      }
+      if (shouldDefer) {
+        consecutiveSidecarLeaderChecks += 1;
+        if (consecutiveSidecarLeaderChecks >= MCP_YIELD_CONSECUTIVE_CHECKS) {
+          parkDaemonForSidecar();
+        }
+      } else {
+        consecutiveSidecarLeaderChecks = 0;
+      }
+    }, MCP_LEASE_WATCH_INTERVAL_MS);
+    leaseWatchTimer.unref?.();
   }
 
   function spawnDaemon() {
     if (shuttingDown) return;
+    daemonParkedForSidecar = false;
+    consecutiveSidecarLeaderChecks = 0;
     lastSpawnMs = Date.now();
-    const child = spawn(process.execPath, [DAEMON_SCRIPT_PATH], {
+    const child = spawn(process.execPath, buildDaemonSpawnArgs(DAEMON_SCRIPT_PATH, process.env), {
       cwd: PANEL_DIR,
       windowsHide: true,
       stdio: ['pipe', 'ignore', 'pipe'],
@@ -321,17 +481,23 @@ function startMcpHostSupervisor() {
       }
     });
 
-    child.stdin.on('error', () => {}); // The daemon can exit before EOF is delivered.
-    child.once('close', (code) => {
-      const yielded = child === yieldedChild;
-      if (yielded) {
-        clearTimeout(yieldTimeout);
-        yieldedChild = null;
-      }
+    child.on('exit', (code) => {
+      const wasParked = daemonParkedForSidecar;
       if (daemonChild === child) {
         daemonChild = null;
       }
-      if (shuttingDown || yielded) return;
+      if (shuttingDown) return;
+      if (wasParked) {
+        if (!shouldDeferDaemonToActiveSidecar()) {
+          daemonParkedForSidecar = false;
+          spawnDaemon();
+        }
+        return;
+      }
+      if (shouldDeferDaemonToActiveSidecar()) {
+        daemonParkedForSidecar = true;
+        return;
+      }
 
       const ranDurationMs = Date.now() - lastSpawnMs;
       let delayMs = code === 0 ? 120 : 350;
@@ -345,7 +511,11 @@ function startMcpHostSupervisor() {
       if (respawnTimer) clearTimeout(respawnTimer);
       respawnTimer = setTimeout(() => {
         respawnTimer = null;
-        reconcileDaemon();
+        if (shouldDeferDaemonToActiveSidecar()) {
+          daemonParkedForSidecar = true;
+          return;
+        }
+        spawnDaemon();
       }, delayMs);
     });
 
@@ -357,7 +527,10 @@ function startMcpHostSupervisor() {
   function shutdownSupervisor() {
     if (shuttingDown) return;
     shuttingDown = true;
-    clearInterval(leaseWatchTimer);
+    if (leaseWatchTimer) {
+      clearInterval(leaseWatchTimer);
+      leaseWatchTimer = null;
+    }
     if (respawnTimer) {
       clearTimeout(respawnTimer);
       respawnTimer = null;
@@ -377,13 +550,14 @@ function startMcpHostSupervisor() {
     }, 1800);
     forceExitTimer.unref?.();
 
-    child.once('close', () => {
+    child.once('exit', () => {
       clearTimeout(forceExitTimer);
       process.exit(0);
     });
 
     try {
-      if (child !== yieldedChild) child.stdin.end('SHUTDOWN_DISPOSE\n');
+      child.stdin?.write('SHUTDOWN_DISPOSE\n');
+      child.stdin?.end();
     } catch {
       try {
         child.kill();
@@ -479,12 +653,24 @@ function startMcpHostSupervisor() {
   process.on('SIGINT', shutdownSupervisor);
   process.stdin.resume();
 
-  void shouldSkipDaemonForParentProcess()
+  void shouldSkipDaemonForParentProcess(process.ppid, { platform: process.platform })
     .then((skipDaemon) => {
       if (shuttingDown || skipDaemon) return;
-      // Give the sidecar time to publish its lease when both hosts start together.
-      leaseWatchTimer = setInterval(reconcileDaemon, 2000);
-      leaseWatchTimer.unref?.();
+      startLeaseWatcher();
+      if (shouldDeferDaemonToActiveSidecar()) {
+        daemonParkedForSidecar = true;
+        return;
+      }
+      spawnDaemon();
+    })
+    .catch(() => {
+      if (shuttingDown) return;
+      startLeaseWatcher();
+      if (shouldDeferDaemonToActiveSidecar()) {
+        daemonParkedForSidecar = true;
+        return;
+      }
+      spawnDaemon();
     });
 }
 

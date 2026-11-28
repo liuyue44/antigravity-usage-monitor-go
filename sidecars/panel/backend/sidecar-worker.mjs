@@ -12,9 +12,8 @@ import {
   bootBundleVersion,
   bootWindowBridgeRuntime,
   dispatchBridgeApiRequest,
-  startConfiguredStandalone,
 } from './api-actions.mjs';
-import { flushQuotaReservationNow } from './quota-reservation.mjs';
+import { computeRuntimeCodeVersion } from './config.mjs';
 import { flushAccountQuotaHistoryNow } from './account-quota-history.mjs';
 import { flushAllEndpointCachesNow } from './endpoint-registry.mjs';
 import { stopLocalBackgroundCacheRebuild } from './local-scanner.mjs';
@@ -37,11 +36,23 @@ const bridgeController = bootWindowBridgeRuntime({
   onRestart: requestWorkerReload,
 });
 
-const stopStandalone = startConfiguredStandalone(requestWorkerReload);
+const driftWatchTimer = setInterval(() => {
+  if (shuttingDown || reloadRequested) return;
+  try {
+    const diskVersion = String(computeRuntimeCodeVersion() || '');
+    if (bootBundleVersion && diskVersion && diskVersion !== String(bootBundleVersion)) {
+      requestWorkerReload();
+    }
+  } catch {
+    // Ignore transient file stat errors while files are being overwritten
+  }
+}, 3000);
+driftWatchTimer.unref?.();
 
 async function gracefulStop() {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(driftWatchTimer);
   try {
     await stopLocalBackgroundCacheRebuild();
   } catch {
@@ -49,13 +60,12 @@ async function gracefulStop() {
   }
   try {
     flushAccountQuotaHistoryNow();
-    flushQuotaReservationNow();
     flushAllEndpointCachesNow();
   } catch {
     // Ignore cache flush errors
   }
   try {
-    await Promise.allSettled([bridgeController?.stop({ disposeWindows: false }), stopStandalone()]);
+    await bridgeController?.stop?.({ disposeWindows: false });
   } catch {
     // Ignore shutdown errors
   }

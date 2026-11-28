@@ -142,7 +142,7 @@ function aqhAppendPoint(points, tsMs, r5h, rWk) {
     const prevSame = aqhSameVal(prev[1], resolved5h) && aqhSameVal(prev[2], resolvedWk);
     if (prevSame && tsMs - prev[0] <= AQH_MAX_FLAT_MERGE_GAP_MS) {
       // Collinear flat segment: advance trailing endpoint timestamp in place
-      if (tsMs - last[0] < 10 * 60_000) return false;
+      if (tsMs - last[0] < 60_000) return false;
       last[0] = tsMs;
       return true;
     }
@@ -297,6 +297,8 @@ export function createAccountQuotaHistoryTracker({
     if (!force && lastPersistMs > 0 && nowMs - lastPersistMs < AQH_PERSIST_MIN_INTERVAL_MS) {
       return;
     }
+    lastPersistMs = nowMs;
+    dirty = false;
     const serializedAccounts = {};
     for (const [email, acc] of accountsMap.entries()) {
       const poolsObj = {};
@@ -317,16 +319,12 @@ export function createAccountQuotaHistoryTracker({
       }
     }
     try {
-      const saved = saveState({
+      saveState({
         schemaVersion: AQH_SCHEMA_VERSION,
         seededFromQr,
         updatedAt: new Date(nowMs).toISOString(),
         accounts: serializedAccounts,
       });
-      if (saved !== false) {
-        dirty = false;
-        lastPersistMs = nowMs;
-      }
     } catch {
       // Best-effort persistence
     }
@@ -363,21 +361,14 @@ export function createAccountQuotaHistoryTracker({
         };
         acc.pools.set(pk, poolEntry);
       }
-      if (p.poolLabel && String(p.poolLabel) !== poolEntry.label) {
-        poolEntry.label = String(p.poolLabel);
-        anyChanged = true;
-      }
-      const lastPoint = poolEntry.points.at(-1);
-      // An unused bucket can report a moving expiry rather than an actual reset.
-      const sliding5h = lastPoint?.[1] === 100 && r5h === 100 && poolEntry.reset5hMs > tsMs;
-      const slidingWk = lastPoint?.[2] === 100 && rWk === 100 && poolEntry.resetWeeklyMs > tsMs;
+      if (p?.poolLabel) poolEntry.label = String(p.poolLabel);
       const nextReset5h = parseIsoMs(p?.resetTime || p?.reset5h);
       const nextResetWk = parseIsoMs(p?.weeklyResetTime || p?.resetWeekly);
-      if (!sliding5h && nextReset5h > 0 && nextReset5h !== poolEntry.reset5hMs) {
+      if (nextReset5h > 0 && nextReset5h !== poolEntry.reset5hMs) {
         poolEntry.reset5hMs = nextReset5h;
         anyChanged = true;
       }
-      if (!slidingWk && nextResetWk > 0 && nextResetWk !== poolEntry.resetWeeklyMs) {
+      if (nextResetWk > 0 && nextResetWk !== poolEntry.resetWeeklyMs) {
         poolEntry.resetWeeklyMs = nextResetWk;
         anyChanged = true;
       }
@@ -386,8 +377,10 @@ export function createAccountQuotaHistoryTracker({
       }
     }
 
-    if (anyChanged) dirty = true;
-    persistIfNeeded(tsMs);
+    if (anyChanged) {
+      dirty = true;
+      persistIfNeeded(tsMs, false);
+    }
   }
 
   function removeAccount(rawEmail, nowMs = Date.now()) {
@@ -454,7 +447,7 @@ function aqhIsTestRuntime() {
 const defaultAccountQuotaHistoryTracker = createAccountQuotaHistoryTracker({
   loadState: () => (aqhIsTestRuntime() ? null : loadJson(ACCOUNT_QUOTA_HISTORY_FILE, null)),
   saveState: (payload) => {
-    if (!aqhIsTestRuntime()) return saveJson(ACCOUNT_QUOTA_HISTORY_FILE, payload);
+    if (!aqhIsTestRuntime()) saveJson(ACCOUNT_QUOTA_HISTORY_FILE, payload);
   },
   loadSeedEvents: () => (aqhIsTestRuntime() ? null : loadJson(QUOTA_RESERVATION_STATE_FILE, null)),
 });

@@ -10,8 +10,11 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import { dispatchBridgeApiRequest } from './api-actions.mjs';
-import { isLocalHostRequest, readCachedPanelAsset } from './http-helpers.mjs';
+import {
+  dispatchBridgeApiRequest,
+  isLocalHostRequest,
+  readLocalAsync,
+} from './api-actions.mjs';
 import { loadSettings, lsRuntimeEndpoint, setLsRuntimeEndpoint } from './config.mjs';
 import { flushAllEndpointCachesNow } from './endpoint-registry.mjs';
 import { stopLocalBackgroundCacheRebuild } from './local-scanner.mjs';
@@ -101,7 +104,7 @@ function extractBearerToken(authHeader) {
   return m ? m[1].trim() : '';
 }
 
-const STANDALONE_LOCALE_COPY = Object.freeze({
+export const STANDALONE_LOCALE_COPY = Object.freeze({
   'zh-CN': {
     htmlLang: 'zh-CN',
     title: '用量监控',
@@ -164,6 +167,15 @@ const STANDALONE_LOCALE_COPY = Object.freeze({
     err: 'Jeton d’accès invalide. Veuillez vérifier et réessayer.',
     placeholder: 'Saisir la clé d’accès --token',
     submit: 'Vérifier et ouvrir le moniteur',
+  },
+  'vi-VN': {
+    htmlLang: 'vi-VN',
+    title: 'Giám sát Dung lượng & Tốc độ',
+    authTitle: 'Giám sát Dung lượng & Tốc độ · Xác minh truy cập',
+    desc: 'Trình giám sát độc lập này đã bật bảo vệ bằng mã truy cập. Nhập token của bạn để tiếp tục.',
+    err: 'Mã truy cập không hợp lệ. Vui lòng kiểm tra và nhập lại.',
+    placeholder: 'Nhập khóa truy cập --token',
+    submit: 'Xác minh & Mở trình giám sát',
   },
 });
 
@@ -449,7 +461,7 @@ function isSameOriginPostRequest(req) {
  *   lsAddr?: string,
  *   csrfToken?: string,
  *   handleApiRequest?: typeof dispatchBridgeApiRequest,
- *   readAssetFn?: typeof readCachedPanelAsset,
+ *   readAssetFn?: typeof readLocalAsync,
  *   onRestart?: (() => void) | null,
  *   skipStartupDiscovery?: boolean
  * }} [options]
@@ -476,7 +488,7 @@ export function createStandaloneWebServer(options = {}) {
     options.handleApiRequest ||
     ((pathname, method, data) =>
       dispatchBridgeApiRequest(pathname, method, data, { onRestart }));
-  const readAsset = options.readAssetFn || readCachedPanelAsset;
+  const readAsset = options.readAssetFn || readLocalAsync;
   const getSettings = typeof options.getSettingsFn === 'function' ? options.getSettingsFn : loadSettings;
 
   function resolveReqLocale(req) {

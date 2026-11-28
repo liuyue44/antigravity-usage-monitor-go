@@ -2,7 +2,7 @@
  * @fileoverview Antigravity Usage Monitor 面板 Sidecar HTTP 服务入口。
  *
  * 职责边界：
- * - 提供前端静态资产路由（`/`、`/app.js`、`/styles.css`，按文件元数据缓存产物）；
+ * - 提供前端静态资产路由（`/`、`/app.js`、`/styles.css`，每次请求从磁盘读取最新产物）；
  * - 提供严格同端口 Loopback 受保护的 JSON API 路由；
  * - 在真实宿主环境中通过 `node:worker_threads` 托管 `./backend/sidecar-worker.mjs`：
  *   当插件在客户端未关闭时执行自更新或外部覆盖文件，主进程保持常驻不退出（守护 `SidecarApp` 宿主端口不断连），
@@ -16,7 +16,7 @@ import { BRIDGE_API_ROUTE_DEFS } from './shared/window-bridge-protocol.mjs';
 import {
   isLocalHostRequest,
   readCachedHostThemeSnapshotSync,
-  readCachedPanelAsset,
+  readLocalAsync,
 } from './backend/http-helpers.mjs';
 
 const app = new SidecarApp();
@@ -207,7 +207,7 @@ async function handleProtectedApi(pathname, method, data, req) {
 app.page(
   '/',
   async () => {
-    const rawHtml = await readCachedPanelAsset('index.html');
+    const rawHtml = await readLocalAsync('index.html');
     const html = isTestHarnessEnv
       ? rawHtml
       : injectHostThemeFallbackIntoHtml(rawHtml, readCachedHostThemeSnapshotSync());
@@ -221,7 +221,7 @@ app.page(
 app.page(
   '/app.js',
   async () =>
-    new Response(await readCachedPanelAsset('app.js'), {
+    new Response(await readLocalAsync('app.js'), {
       contentType: 'application/javascript; charset=utf-8',
       headers: NO_STORE_HEADERS,
     })
@@ -230,7 +230,7 @@ app.page(
 app.page(
   '/styles.css',
   async () =>
-    new Response(await readCachedPanelAsset('styles.css'), {
+    new Response(await readLocalAsync('styles.css'), {
       contentType: 'text/css; charset=utf-8',
       headers: NO_STORE_HEADERS,
     })
